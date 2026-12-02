@@ -104,6 +104,11 @@ public class TiffJobState
     {
         lock (Sync) { return new List<string>(Logs); }
     }
+
+    public void IncrementDone()
+    {
+        Interlocked.Increment(ref Done);
+    }
 }
 
 public class CorruptItem
@@ -154,11 +159,54 @@ public class RenameGroup
     public List<RenameGroupItem> Folders = new List<RenameGroupItem>();
 }
 
+public class MoveUndoRecord
+{
+    public string MovedPath;
+    public string OriginalParentDir;
+    public string FolderName;
+    public bool WasCopy;
+}
+
+public class MoveJobState
+{
+    public readonly object Sync = new object();
+    public bool IsRunning;
+    public bool StopRequested;
+    public bool IsSameVolume;
+    public bool CopyOnly;
+    public string SrcPath = "";
+    public string DstParentPath = "";
+    public string FinalPath = "";
+    public string FolderName = "";
+    public int TotalFiles;
+    public int DoneFiles;
+    public long TotalBytes;
+    public long DoneBytes;
+    public string CurrentItem = "";
+    public string ErrorMessage = "";
+    public List<string> Logs = new List<string>();
+
+    public void AddLog(string msg)
+    {
+        lock (Sync)
+        {
+            Logs.Add(msg);
+            if (Logs.Count > 300) Logs.RemoveAt(0);
+        }
+    }
+
+    public List<string> GetLogsSnapshot()
+    {
+        lock (Sync) { return new List<string>(Logs); }
+    }
+}
+
 public static class JarvisCore
 {
     private const string DefaultBaseDir = @"G:\Yuri\Pastas Geovani\Conferência";
     private static string _lastDir = DefaultBaseDir;
     public static RenameUndoBatch LastRenameUndo = null;
+    public static MoveUndoRecord LastMoveUndo = null;
 
     private static int CountTiffsInDir(string dir)
     {
@@ -193,7 +241,7 @@ public static class JarvisCore
                         for (int i = 0; i < subs.Length; i++)
                         {
                             string sn = Path.GetFileName(subs[i]);
-                            if (string.IsNullOrEmpty(sn) || sn.Equals("jpg", StringComparison.OrdinalIgnoreCase) || IsSystemSkipDir(sn)) continue;
+                            if (string.IsNullOrEmpty(sn) || sn.Equals("jpg", StringComparison.OrdinalIgnoreCase) || sn.EndsWith("-jpg", StringComparison.OrdinalIgnoreCase) || IsSystemSkipDir(sn)) continue;
                             q.Enqueue(new KeyValuePair<string, int>(subs[i], depth + 1));
                         }
                     }
@@ -304,6 +352,7 @@ public static class JarvisCore
         List<string> fastRoots = new List<string>();
         fastRoots.Add(_lastDir);
         fastRoots.Add(DefaultBaseDir);
+        if (Directory.Exists(DefaultBaseDir)) fastRoots.Add(Path.GetPathRoot(DefaultBaseDir));
         fastRoots.Add(extraRoot);
         fastRoots.Add(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
         if (!string.IsNullOrEmpty(userProf))
@@ -660,6 +709,249 @@ public static class JarvisCore
     }
 
     // =========================================================================
+    // MODULO EXTRA: MOVER / TRANSFERIR PASTAS PELO CHAT (COM PROGRESSO E UNDO)
+    // =========================================================================
+    public static long[] InspectFolderStats(string dir)
+    {
+        long files = 0, bytes = 0, dirs = 0;
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return new long[] { 0, 0, 0 };
+        Queue<string> q = new Queue<string>();
+        q.Enqueue(dir);
+        while (q.Count > 0)
+        {
+            string cur = q.Dequeue();
+            try
+            {
+                string[] fs = Directory.GetFiles(cur);
+                for (int i = 0; i < fs.Length; i++)
+                {
+                    files++;
+                    try { bytes += new FileInfo(fs[i]).Length; } catch { }
+                }
+            }
+            catch { }
+            try
+            {
+                string[] subs = Directory.GetDirectories(cur);
+                for (int i = 0; i < subs.Length; i++) { dirs++; q.Enqueue(subs[i]); }
+            }
+            catch { }
+        }
+        return new long[] { files, bytes, dirs };
+    }
+
+    private static void CopyAndDeleteRecursive(string srcDir, string dstDir, MoveJobState st)
+    {
+        CopyAndDeleteRecursive(srcDir, dstDir, st, false);
+    }
+
+    private static void CopyAndDeleteRecursive(string srcDir, string dstDir, MoveJobState st, bool keepSource)
+    {
+        List<string> allDirs = new List<string>();
+        List<string> allFiles = new List<string>();
+        Queue<string> q = new Queue<string>();
+        q.Enqueue(srcDir);
+        allDirs.Add(srcDir);
+
+        while (q.Count > 0)
+        {
+            string cur = q.Dequeue();
+            try
+            {
+                string[] fs = Directory.GetFiles(cur);
+                for (int i = 0; i < fs.Length; i++) allFiles.Add(fs[i]);
+            }
+            catch { }
+            try
+            {
+                string[] subs = Directory.GetDirectories(cur);
+                for (int i = 0; i < subs.Length; i++) { allDirs.Add(subs[i]); q.Enqueue(subs[i]); }
+            }
+            catch { }
+        }
+
+        for (int i = 0; i < allDirs.Count; i++)
+        {
+            if (st != null && st.StopRequested) return;
+            string rel = allDirs[i].Substring(srcDir.Length).TrimStart('\\', '/');
+            string targetSub = string.IsNullOrEmpty(rel) ? dstDir : Path.Combine(dstDir, rel);
+            if (!Directory.Exists(targetSub)) Directory.CreateDirectory(targetSub);
+        }
+
+        byte[] buffer = new byte[65536];
+        int lastMilestonePct = 0;
+        for (int i = 0; i < allFiles.Count; i++)
+        {
+            if (st != null && st.StopRequested) return;
+            string srcFile = allFiles[i];
+            string rel = srcFile.Substring(srcDir.Length).TrimStart('\\', '/');
+            string dstFile = Path.Combine(dstDir, rel);
+            if (st != null) st.CurrentItem = rel;
+
+            long expectedLen = new FileInfo(srcFile).Length;
+            using (FileStream fsIn = new FileStream(srcFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (FileStream fsOut = new FileStream(dstFile, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                int read;
+                while ((read = fsIn.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (st != null && st.StopRequested) break;
+                    fsOut.Write(buffer, 0, read);
+                    if (st != null) st.DoneBytes += read;
+                }
+            }
+
+            if (st != null && st.StopRequested)
+            {
+                try { if (File.Exists(dstFile)) File.Delete(dstFile); } catch { }
+                return;
+            }
+
+            long actualLen = new FileInfo(dstFile).Length;
+            if (actualLen != expectedLen)
+                throw new IOException("Tamanho divergente apos copia: " + rel);
+
+            if (!keepSource) File.Delete(srcFile);
+            if (st != null)
+            {
+                st.DoneFiles++;
+                int pct = st.TotalFiles > 0 ? (int)((st.DoneFiles * 100L) / st.TotalFiles) : 100;
+                if (pct >= lastMilestonePct + 20 && pct < 100)
+                {
+                    lastMilestonePct = (pct / 20) * 20;
+                    string verb = keepSource ? "Copiando" : "Transferindo";
+                    st.AddLog(string.Format("{0}... {1}% ({2}/{3} arquivos) - {4}", verb, lastMilestonePct, st.DoneFiles, st.TotalFiles, rel));
+                }
+            }
+        }
+
+        if (!keepSource)
+        {
+            for (int i = allDirs.Count - 1; i >= 0; i--)
+            {
+                try { if (Directory.GetFiles(allDirs[i]).Length == 0 && Directory.GetDirectories(allDirs[i]).Length == 0) Directory.Delete(allDirs[i]); }
+                catch { }
+            }
+        }
+    }
+
+    public static void ExecuteMoveJob(MoveJobState st)
+    {
+        try
+        {
+            string src = st.SrcPath.TrimEnd('\\', '/');
+            string dstParent = st.DstParentPath.TrimEnd('\\', '/');
+            if (!Directory.Exists(src)) { st.ErrorMessage = "Pasta de origem nao encontrada: " + src; return; }
+            if (!Directory.Exists(dstParent)) { st.ErrorMessage = "Pasta de destino nao encontrada: " + dstParent; return; }
+
+            string folderName = Path.GetFileName(src);
+            string finalPath = Path.Combine(dstParent, folderName);
+            st.FolderName = folderName;
+            st.FinalPath = finalPath;
+
+            if (string.Equals(src, finalPath, StringComparison.OrdinalIgnoreCase))
+            {
+                st.ErrorMessage = "A pasta ja esta dentro desse destino.";
+                return;
+            }
+            if (finalPath.StartsWith(src + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                st.ErrorMessage = "Nao e possivel mover uma pasta para dentro dela mesma.";
+                return;
+            }
+            if (Directory.Exists(finalPath))
+            {
+                st.ErrorMessage = "Ja existe uma pasta chamada '" + folderName + "' no destino (" + finalPath + ").";
+                return;
+            }
+
+            st.AddLog("Mapeando estrutura e arquivos de '" + folderName + "'...");
+            long[] stats = InspectFolderStats(src);
+            st.TotalFiles = (int)stats[0];
+            st.TotalBytes = stats[1];
+
+            string rootSrc = Path.GetPathRoot(Path.GetFullPath(src));
+            string rootDst = Path.GetPathRoot(Path.GetFullPath(dstParent));
+            st.IsSameVolume = string.Equals(rootSrc, rootDst, StringComparison.OrdinalIgnoreCase);
+
+           if (st.CopyOnly)
+            {
+                st.AddLog("Copiando '" + folderName + "' (" + st.TotalFiles + " arquivo(s)) mantendo a pasta original...");
+                CopyAndDeleteRecursive(src, finalPath, st, true);
+                if (st.StopRequested)
+                {
+                    st.AddLog("Copia interrompida pelo usuario.");
+                    return;
+                }
+                st.AddLog("Copia concluida e verificada (" + st.DoneFiles + " arquivo(s) copiados).");
+            }
+            else if (st.IsSameVolume)
+            {
+                st.AddLog("Transferindo '" + folderName + "' (" + st.TotalFiles + " arquivo(s)) para o destino...");
+                st.CurrentItem = folderName;
+                Directory.Move(src, finalPath);
+                st.DoneFiles = st.TotalFiles;
+                st.DoneBytes = st.TotalBytes;
+                st.AddLog("Movimentacao concluida e verificada (" + st.TotalFiles + " arquivo(s) no destino).");
+            }
+            else
+            {
+                st.AddLog("Transferindo entre unidades/rede (" + st.TotalFiles + " arquivo(s))...");
+                CopyAndDeleteRecursive(src, finalPath, st, false);
+                if (st.StopRequested)
+                {
+                    st.AddLog("Transferencia interrompida pelo usuario.");
+                    return;
+                }
+                st.AddLog("Todos os " + st.DoneFiles + " arquivo(s) foram transferidos e verificados.");
+            }
+
+            MoveUndoRecord undo = new MoveUndoRecord();
+            undo.MovedPath = finalPath;
+            undo.OriginalParentDir = Path.GetDirectoryName(src);
+            undo.FolderName = folderName;
+            undo.WasCopy = st.CopyOnly;
+            LastMoveUndo = undo;
+        }
+        catch (Exception ex)
+        {
+            st.ErrorMessage = ex.Message;
+            st.AddLog("ERRO: " + ex.Message);
+        }
+    }
+
+    public static string UndoLastMove()
+    {
+        if (LastMoveUndo == null || string.IsNullOrEmpty(LastMoveUndo.MovedPath) || !Directory.Exists(LastMoveUndo.MovedPath))
+            return "Nenhuma operacao recente para desfazer.";
+
+        string name = LastMoveUndo.FolderName;
+        if (LastMoveUndo.WasCopy)
+        {
+            Directory.Delete(LastMoveUndo.MovedPath, true);
+            LastMoveUndo = null;
+            return "OK:" + name;
+        }
+
+        if (!Directory.Exists(LastMoveUndo.OriginalParentDir))
+            return "A pasta original nao existe mais: " + LastMoveUndo.OriginalParentDir;
+
+        string backPath = Path.Combine(LastMoveUndo.OriginalParentDir, LastMoveUndo.FolderName);
+        if (Directory.Exists(backPath))
+            return "Ja existe uma pasta com o nome '" + LastMoveUndo.FolderName + "' na origem.";
+
+        string rootA = Path.GetPathRoot(Path.GetFullPath(LastMoveUndo.MovedPath));
+        string rootB = Path.GetPathRoot(Path.GetFullPath(LastMoveUndo.OriginalParentDir));
+        if (string.Equals(rootA, rootB, StringComparison.OrdinalIgnoreCase))
+            Directory.Move(LastMoveUndo.MovedPath, backPath);
+        else
+            CopyAndDeleteRecursive(LastMoveUndo.MovedPath, backPath, null, false);
+
+        LastMoveUndo = null;
+        return "OK:" + name;
+    }
+
+    // =========================================================================
     // MODULO 2: CONFERIR PASTAS x PLANILHA EXCEL (.xlsx / .csv) SEM EXCEL COM
     // =========================================================================
     private static int ColLettersToIndex(string cellRef)
@@ -1009,10 +1301,10 @@ public static class JarvisCore
         return null;
     }
 
-    public static void ConvertSingleTiff(string tifPath, string destDir, int quality, int maxWidth, int limitKB, TiffJobState st)
+    public static void ConvertSingleTiff(string tifPath, string destDir, string customBaseName, int quality, int maxWidth, int limitKB, TiffJobState st)
     {
         string fileName = Path.GetFileName(tifPath);
-        string baseName = Path.GetFileNameWithoutExtension(tifPath);
+        string baseName = !string.IsNullOrWhiteSpace(customBaseName) ? customBaseName.Trim() : Path.GetFileNameWithoutExtension(tifPath);
         ImageCodecInfo jpgCodec = GetJpegCodec();
 
         byte[] rawBytes = File.ReadAllBytes(tifPath);
@@ -1049,7 +1341,7 @@ public static class JarvisCore
                 {
                     File.WriteAllBytes(finalPath, candidate);
                     Interlocked.Increment(ref st.Converted);
-                    st.AddLog(string.Format("OK (<= {0} KB): {1} ({2:F1} KB)", limitKB, outName, candKB));
+                    st.AddLog(string.Format("OK (<= {0} KB): {1} -> {2} ({3:F1} KB)", limitKB, fileName, outName, candKB));
                 }
                 else
                 {
@@ -1075,7 +1367,7 @@ public static class JarvisCore
                             File.WriteAllBytes(finalPath, outBytes);
                             Interlocked.Increment(ref st.Converted);
                             Interlocked.Increment(ref st.Reencoded);
-                            st.AddLog(string.Format("Re-encode (Q={0}): {1} ({2:F1} KB)", quality, outName, outBytes.Length / 1024.0));
+                            st.AddLog(string.Format("Re-encode (Q={0}): {1} -> {2} ({3:F1} KB)", quality, fileName, outName, outBytes.Length / 1024.0));
                         }
                     }
                 }
@@ -1277,6 +1569,8 @@ Add-Type -TypeDefinition $csharpCode -ReferencedAssemblies @(
     'System.Drawing', 'System.Windows.Forms', 'System.Core',
     'System.IO.Compression', 'System.IO.Compression.FileSystem', 'System.Xml'
 )
+$confModPath = Join-Path $PSScriptRoot 'modulo_conferente.ps1'
+if (Test-Path $confModPath) { . $confModPath } else { throw "Arquivo 'modulo_conferente.ps1' nao encontrado!" }
 
 # ==============================================================================
 # INTERFACE WEB LOCAL (TEMA DARK PRETO ABSOLUTO + CYAN J.A.R.V.I.S.)
@@ -1391,8 +1685,9 @@ $htmlTemplate = @'
     .core-telemetry span { color: var(--gold-bright); }
 
     .main { position: relative; z-index: 10; flex: 1; display: flex; flex-direction: column; overflow: hidden; }
-    .panel { display: none; flex: 1; flex-direction: column; overflow-y: auto; padding: 20px 26px; gap: 14px; }
+    .panel { display: none; flex: 1; flex-direction: column; overflow-y: auto; padding: 20px 26px 34px; gap: 14px; }
     .panel.active { display: flex; }
+    .panel > * { flex-shrink: 0; }
     .panel-header { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
     .panel-header h2 {
       font-size: 1.15rem; color: var(--gold-bright); letter-spacing: 0.05em;
@@ -1441,8 +1736,8 @@ $htmlTemplate = @'
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(245, 158, 11, 0.14); }
     th { color: var(--gold-bright); font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.05em; background: rgba(0, 0, 0, 0.55); }
     .table-wrap {
-      max-height: 360px; overflow: auto; border: 1px solid var(--border); border-radius: 8px;
-      background: rgba(6, 5, 4, 0.90);
+      min-height: 260px; max-height: 460px; overflow: auto; border: 1px solid var(--border); border-radius: 8px;
+      background: rgba(6, 5, 4, 0.90); flex-shrink: 0;
     }
     .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 0.74rem; font-weight: 600; }
     .b-ok { background: rgba(16,185,129,0.18); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.45); }
@@ -1546,6 +1841,44 @@ $htmlTemplate = @'
       border: 1px solid var(--border); color: #d6cbb8; cursor: pointer; transition: 0.15s;
     }
     .chip:hover { border-color: var(--gold-bright); color: var(--gold-bright); background: rgba(245, 158, 11, 0.14); }
+/* ===== Modulo 5: Conferente de Docs + Modal Tela Cheia ===== */
+    .cf-grid { display: grid; grid-template-columns: 1fr 2fr; gap: 14px; }
+    @media (max-width: 960px) { .cf-grid { grid-template-columns: 1fr; } }
+    .cf-caixas { max-height: 170px; overflow-y: auto; background: rgba(0,0,0,0.65); border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 6px; }
+    .cf-caixa-item { display: flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--text); cursor: pointer; }
+    .cf-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+    .cf-ctrl { background: rgba(0,0,0,0.55); border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+    .cf-ctrl label { display: flex; justify-content: space-between; align-items: center; gap: 6px; color: var(--text); font-size: 0.8rem; }
+    .cf-ctrl small { color: var(--muted); font-size: 0.72rem; }
+    .cf-stats5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+    .cf-pill { font-size: 0.72rem; padding: 3px 9px; border-radius: 99px; font-family: Consolas, monospace; border: 1px solid var(--border-strong); background: rgba(245,158,11,0.12); color: var(--gold-bright); }
+    .cf-pill.ok { border-color: rgba(16,185,129,0.5); background: rgba(16,185,129,0.14); color: #6ee7b7; }
+    .cf-pill.err { border-color: rgba(239,68,68,0.5); background: rgba(239,68,68,0.15); color: #fca5a5; }
+    .b-virado { background: rgba(168,85,247,0.22); color: #d8b4fe; border: 1px solid rgba(168,85,247,0.45); }
+    .cf-modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.92); display: none; align-items: center; justify-content: center; z-index: 999; padding: 10px; }
+    .cf-modal-bg.open { display: flex; }
+    .cf-modal-bg.is-fs { padding: 0; }
+    .cf-modal { background: #0b0a08; border: 1px solid var(--border-strong); border-radius: 10px; width: 96vw; height: 95vh; max-width: 1500px; display: flex; flex-direction: column; overflow: hidden; }
+    .cf-modal.is-fs { width: 100vw; height: 100vh; max-width: 100vw; border-radius: 0; border: none; }
+    .cf-modal-sm { max-width: 470px; width: 100%; height: auto; padding: 20px; gap: 14px; }
+    .cf-m-head, .cf-m-foot { padding: 7px 14px; background: #110f0b; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
+    .cf-m-head { border-bottom: 1px solid var(--border); }
+    .cf-m-foot { border-top: 1px solid var(--border); }
+    .cf-m-info { min-width: 0; flex: 1; }
+    .cf-m-title { display: flex; align-items: center; gap: 8px; overflow: hidden; }
+    .cf-m-title strong { font-size: 0.9rem; white-space: nowrap; color: var(--gold-bright); }
+    .cf-m-sub { font-size: 0.75rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cf-m-reason { font-size: 0.74rem; color: #fde68a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+    .cf-m-bar { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+    .cf-m-bar button { padding: 5px 9px; font-size: 0.78rem; }
+    .cf-zoom { display: flex; align-items: center; gap: 3px; background: #000; border: 1px solid var(--border); padding: 2px 5px; border-radius: 6px; }
+    .cf-zoom button { border: none; background: transparent; padding: 3px 7px; }
+    .cf-m-body { padding: 10px; overflow: auto; display: flex; background: #050506; flex: 1; cursor: grab; user-select: none; }
+    .cf-m-body.dragging { cursor: grabbing; }
+    .cf-stage { position: relative; margin: auto; display: inline-block; line-height: 0; flex-shrink: 0; }
+    .cf-stage img { display: block; border: 1px solid #2a241b; pointer-events: none; }
+    .cf-guide-v { position: absolute; top: 0; bottom: 0; width: 0; border-left: 2px dashed rgba(239,68,68,0.9); pointer-events: none; }
+    .cf-guide-h { position: absolute; left: 0; right: 0; height: 0; border-top: 2px dashed rgba(239,68,68,0.9); pointer-events: none; }
   </style>
 </head>
 <body>
@@ -1564,11 +1897,12 @@ $htmlTemplate = @'
     <button class="nav-btn" data-panel="excel">2. Planilha &times; Pastas</button>
     <button class="nav-btn" data-panel="tiff">3. Resgate Kodak (TIFF)</button>
     <button class="nav-btn" data-panel="corrupt">4. JPG Corrompido</button>
+    <button class="nav-btn" data-panel="conferente">5. Conferente de Docs</button>
     <div class="sidebar-foot">
       <div class="core-telemetry">
         STATUS: <span id="coreStateTxt">STANDBY</span><br/>
         REDE: <span>LOCAL 127.0.0.1</span><br/>
-        M&Oacute;DULOS: <span>4 ATIVOS</span>
+        M&Oacute;DULOS: <span>5 ATIVOS</span>
       </div>
       <button id="btnHoloMode" style="width:100%;" title="Alternar qualidade do holograma para economizar CPU/GPU">Holograma: Normal (30fps)</button>
       <button id="btnShutdown" class="btn-danger" style="width:100%;">Encerrar J.A.R.V.I.S.</button>
@@ -1596,6 +1930,7 @@ $htmlTemplate = @'
       <div class="chat-footer">
         <div class="chat-footer-inner">
           <div class="chips" id="chatChips">
+<span class="chip" data-ex="Conferir documentos virados e riscos na pasta">Conferir Docs (OCR + MLP)</span>
             <span class="chip" data-ex="Renumerar pastas com prefixo 146_122019_CAIXA comecando no 7">Renumerar a partir do 7</span>
             <span class="chip" data-ex="Converter tiff para jpg abaixo de 999kb">Converter TIFF Kodak</span>
             <span class="chip" data-ex="Conferir pastas com a planilha Excel">Planilha &times; Pastas</span>
@@ -1853,7 +2188,155 @@ $htmlTemplate = @'
         </table>
       </div>
     </section>
+	<!-- PAINEL 5: CONFERENTE DE DOCS (v7.1 + MLP) -->
+    <section id="panel-conferente" class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>5. Conferente de Documentos (OCR + MLP)</h2>
+          <p>Detecta folhas viradas, riscos de scanner e p&aacute;ginas em branco com aprendizado local (<code>cerebro_v7.json</code>). O holograma pausa automaticamente durante o OCR.</p>
+        </div>
+        <div class="row">
+          <span id="cfOcrPill" class="cf-pill ok">Verificando OCR...</span>
+          <span id="cfBrainPill" class="cf-pill">MLP: 0 li&ccedil;&otilde;es</span>
+        </div>
+      </div>
+
+      <div class="row">
+        <button id="cfBtnPick" class="btn-cyan">1. Escolher Pasta</button>
+        <button id="cfBtnStart" class="btn-ok" disabled>2. Iniciar Confer&ecirc;ncia</button>
+        <button id="cfBtnStop" class="btn-danger" disabled>Parar</button>
+        <button id="cfBtnTeach" class="btn-warn">Ensinar Erro que Escapou</button>
+        <button id="cfBtnExport" disabled>Exportar CSV</button>
+      </div>
+
+      <div class="cf-grid">
+        <div class="card">
+          <div class="row" style="justify-content:space-between; align-items:center;">
+            <strong style="font-size:0.84rem; color:var(--gold-bright);">Rela&ccedil;&atilde;o &amp; Caixas</strong>
+            <span id="cfCaixasToggle" style="display:none;">
+              <button id="cfBtnAll" style="padding:3px 8px; font-size:0.74rem;">Todas</button>
+              <button id="cfBtnNone" style="padding:3px 8px; font-size:0.74rem;">Nenhuma</button>
+            </span>
+          </div>
+          <div id="cfRelacaoPath" style="font-size:0.8rem; color:#fde68a; word-break:break-all;">Nenhuma pasta selecionada.</div>
+          <div id="cfCaixasList" class="cf-caixas">
+            <span style="color:var(--muted); font-size:0.8rem; grid-column:1/-1;">Clique em "1. Escolher Pasta" ou pe&ccedil;a no chat.</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <strong style="font-size:0.84rem; color:var(--gold-bright);">Calibragem &amp; Rede Neural</strong>
+          <div class="cf-controls">
+            <div class="cf-ctrl">
+              <label><span><input type="checkbox" id="cfChkOrient" checked /> Detectar Virados</span></label>
+              <label><span><input type="checkbox" id="cfChkHand" checked /> Manuscritos Virados</span></label>
+              <label><span><input type="checkbox" id="cfChkBrain" checked /> Usar Rede Neural MLP</span></label>
+              <label><span><input type="checkbox" id="cfChkAuto" /> Girar e Salvar Auto</span></label>
+              <label><span>Threads CPU</span><strong id="cfValThreads">6</strong></label>
+              <input type="range" id="cfRngThreads" min="1" max="12" value="6" />
+            </div>
+            <div class="cf-ctrl">
+              <label><span>Altura Risco</span><strong id="cfValStreakH">55%</strong></label>
+              <input type="range" id="cfRngStreakH" min="35" max="90" value="55" />
+              <label><span>Contraste Risco</span><strong id="cfValStreakC">12</strong></label>
+              <input type="range" id="cfRngStreakC" min="6" max="40" value="12" />
+              <label><span><input type="checkbox" id="cfChkHoriz" /> Riscos Horizontais</span></label>
+              <label><span>Limite Branco</span><strong id="cfValBlank">0.05%</strong></label>
+              <input type="range" id="cfRngBlank" min="0.01" max="0.50" step="0.01" value="0.05" />
+              <small>Modal: [F] Tela Cheia | [Espa&ccedil;o] FP | [Enter] OK | [Z] Desfazer | [A/D/W] Girar</small>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="cf-stats5">
+        <div class="stat"><div class="l">Mapeado</div><div class="v" id="cfStTotal">0</div></div>
+        <div class="stat"><div class="l">Verificados</div><div class="v" style="color:var(--ok)" id="cfStDone">0</div></div>
+        <div class="stat"><div class="l">Virados</div><div class="v" style="color:#d8b4fe" id="cfStVir">0</div></div>
+        <div class="stat"><div class="l">Com Risco</div><div class="v" style="color:var(--danger)" id="cfStRis">0</div></div>
+        <div class="stat"><div class="l">Em Branco</div><div class="v" style="color:var(--warn)" id="cfStBra">0</div></div>
+      </div>
+
+      <div class="card" id="cfProgWrap" style="display:none;">
+        <div class="row" style="justify-content:space-between; font-size:0.82rem; color:var(--muted);">
+          <span id="cfProgTxt">Preparando...</span>
+          <strong id="cfProgPct" style="color:var(--gold-bright);">0%</strong>
+        </div>
+        <div class="progress-bg"><div id="cfProgFill" class="progress-fill"></div></div>
+        <div class="row" style="justify-content:space-between; font-size:0.8rem; color:var(--muted);">
+          <span>Restante: <strong id="cfEtaRem" style="color:var(--gold-bright);">--:--</strong></span>
+          <span>Velocidade: <strong id="cfEtaSpd">0,0 docs/s</strong></span>
+          <span>Decorrido: <strong id="cfEtaElap">00:00</strong></span>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab active" data-cftab="all">Todos (<span id="cfCntAll">0</span>)</button>
+        <button class="tab" data-cftab="virado">Virados (<span id="cfCntVir">0</span>)</button>
+        <button class="tab" data-cftab="risco">Com Risco (<span id="cfCntRis">0</span>)</button>
+        <button class="tab" data-cftab="branco">Em Branco (<span id="cfCntBra">0</span>)</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Caixa</th><th>Pasta</th><th>Arquivo</th><th>Ocorr&ecirc;ncia</th><th>Detalhes</th><th>A&ccedil;&atilde;o</th></tr></thead>
+          <tbody id="cfBody"><tr><td colspan="6" style="color:var(--muted); text-align:center; padding:24px;">Nenhum alerta registrado ainda.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
   </main>
+
+  <!-- Modal Visualizador do Conferente (Tela Cheia + Desfazer) -->
+  <div id="cfModalBg" class="cf-modal-bg">
+    <div id="cfModalBox" class="cf-modal">
+      <div class="cf-m-head">
+        <div class="cf-m-info">
+          <div class="cf-m-title"><strong id="cfMTitle">Arquivo</strong><span id="cfMSub" class="cf-m-sub"></span></div>
+          <div id="cfMReason" class="cf-m-reason"></div>
+        </div>
+        <div class="cf-m-bar">
+          <div class="cf-zoom">
+            <button id="cfZOut">&minus;</button><span id="cfZLbl" style="font-size:0.76rem; min-width:38px; text-align:center; color:var(--gold-bright);">100%</span>
+            <button id="cfZIn">+</button><button id="cfZFit">Ajustar</button>
+          </div>
+          <button id="cfBtnGuide" style="display:none;">Ocultar Guia</button>
+          <button id="cfBtnFs">Tela Cheia (F)</button>
+          <button id="cfBtnClose">Fechar</button>
+        </div>
+      </div>
+      <div class="cf-m-body" id="cfMBody">
+        <div class="cf-stage"><img id="cfMImg" alt="Documento" /><div id="cfMGuide" style="display:none;"></div></div>
+      </div>
+      <div class="cf-m-foot">
+        <div class="cf-m-bar">
+          <button id="cfBtnPrev">&lsaquo; Anterior</button>
+          <button id="cfBtnNext">Pr&oacute;ximo &rsaquo;</button>
+          <button id="cfRotL">90&deg; Esq (A)</button>
+          <button id="cfRotR">90&deg; Dir (D)</button>
+          <button id="cfRot180">180&deg; (W)</button>
+        </div>
+        <div class="cf-m-bar">
+          <span id="cfMStatus" style="font-size:0.78rem; color:#6ee7b7;"></span>
+          <button id="cfBtnUndo" disabled>Desfazer (Z)</button>
+          <button id="cfBtnFP" class="btn-warn">Falso Positivo (Espa&ccedil;o)</button>
+          <button id="cfBtnTP" class="btn-ok">Confirmar (Enter)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Ensinar Erro que Escapou -->
+  <div id="cfTeachBg" class="cf-modal-bg">
+    <div class="cf-modal cf-modal-sm">
+      <h3 style="color:var(--gold-bright);">Ensinar Erro que Escapou</h3>
+      <p style="font-size:0.82rem; color:var(--muted);">Extrai apenas a assinatura visual an&ocirc;nima e treina a MLP na hora.</p>
+      <button id="cfTeachVir" class="btn-cyan">Escolher JPG Virado que Escapou</button>
+      <button id="cfTeachRis" class="btn-danger">Escolher JPG com Risco que Escapou</button>
+      <div id="cfTeachSt" style="font-size:0.82rem; color:#6ee7b7; min-height:18px;"></div>
+      <div style="display:flex; justify-content:flex-end;"><button id="cfTeachClose">Fechar</button></div>
+    </div>
+  </div>
+
+
 
   <script>
     // =========================================================================
@@ -2278,6 +2761,7 @@ $htmlTemplate = @'
         try { const saved = localStorage.getItem('jarvisHoloMode'); if (VALID_MODES.includes(saved)) holoMode = saved; } catch (e) {}
       }
       let lastFrameMs = 0;
+	let holoPaused = false;
       let rafId = 0;
 
       let fboScene = null, fboBlurA = null, fboBlurB = null;
@@ -2376,7 +2860,7 @@ $htmlTemplate = @'
 
       function frame(now) {
         rafId = 0;
-        if (holoMode === 'off' || document.hidden) return;
+        if (holoMode === 'off' || document.hidden || holoPaused) return;
         rafId = requestAnimationFrame(frame);
 
         const minMs = holoMode === 'high' ? 16.9 : (holoMode === 'eco' ? 66 : 33); // 59fps, 30fps ou 15fps
@@ -2450,6 +2934,13 @@ $htmlTemplate = @'
             el.textContent = label;
             clearTimeout(el._tm);
             el._tm = setTimeout(() => { el.textContent = 'STANDBY'; }, 2400);
+          }
+        },
+        setPaused(p) {
+          holoPaused = !!p;
+          if (!holoPaused && holoMode !== 'off' && !rafId) {
+            lastFrameMs = 0;
+            rafId = requestAnimationFrame(frame);
           }
         }
       };
@@ -2650,6 +3141,7 @@ $htmlTemplate = @'
                 ['rename', 'Renumerar Pastas'],
                 ['excel', 'Planilha x Pastas'],
                 ['corrupt', 'Buscar JPG Corrompido'],
+                ['conferente', 'Conferente de Docs (OCR + MLP)'],
                 ['talk', 'Apenas Conversa']
               ];
               opts.forEach(([id, lbl]) => {
@@ -2948,23 +3440,213 @@ $htmlTemplate = @'
       if (/(\bti+f+\b|kodak|\bconver[ts]\w*|transform\w*.*(?:ti+f+|jpg|jpeg|doc|arquiv|imag)|passar.*jpg|mudar.*jpg)/.test(low)) return 'tiff';
       // 3) JPG Corrompido
       if (/(corromp|quebrad|defeit|danific|0\s*kb|vazio)/.test(low)) return 'corrupt';
-      // 4) Planilha x Pastas
-      if (/(planilha|excel|xlsx|csv|bater|conferir.*caixa|cruzar)/.test(low)) return 'excel';
-      // 5) Renumerar Pastas (so casa "pasta -3" quando numero e isolado, sem confundir com "pasta 1_022022_CAIXA")
-      if (/(renom|renumer|sequenc|comec\w*.*pasta|pasta.*comec\w*|trocar nome|\bpasta\s+-?\d+(?=$|[\s.,;!?]))/.test(low)) return 'rename';
+      // 3.5) Copiar ou Mover / Transferir Pastas
+      if (/\b(copi\w*|dupli\w*|clon\w*|mova|mover|moviment\w*|transfira|transfer\w*|desloqu\w*|deslocar|coloque.*dentro|colocar.*dentro)\b/.test(low)) return 'move';
+      // 4) Planilha x Pastas (quando mencionar planilha, excel, csv, bater ou cruzar)
+      if (/(planilha|excel|xlsx|csv|bater|cruzar)/.test(low)) return 'excel';
+      // 5) Conferente de Docs (confira/conferir relacao/caixa/docs, virado, risco, branco, ocr, mlp)
+      if (/(conferente|confer\w*|confir\w*|relacao|virad|deitad|ponta.?cabeca|risco|folha.*branco|em branco|triagem|ocr|mlp)/.test(low)) return 'conferente';
 
       return 'talk';
     }
 
     let pendingChatConfirm = null;
     let chatTiffRunning = false;
+    let chatMoveRunning = false;
+
+    function cleanFolderRef(raw) {
+      let s = String(raw || '').trim().replace(/[.,;!?]+$/g, '').trim();
+      if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+        return s.slice(1, -1).trim();
+      }
+      return s.replace(/^(?:a\s+pasta|o\s+diretorio|o\s+diret\u00f3rio|pasta|diretorio|diret\u00f3rio|a|o)\s+/i, '').trim();
+    }
+
+    function parseMoveCommand(txt) {
+      const isCopy = /\b(copi\w*|dupli\w*|clon\w*)\b/i.test(txt);
+      const stripped = txt.replace(/^(?:por\s+favor\s+|jarvis[,\s]+)?(?:quero\s+que\s+|preciso\s+que\s+|pode\s+|poderia\s+)?(?:fa[cç]a\s+(?:uma\s+)?c[oó]pia\s+d[aeo]s?\s+|copie|copiar|duplique|duplicar|clone|clonar|mova|mover|movimente|movimentar|transfira|transferir|desloque|deslocar|passe|passar|leve|levar|coloque|colocar)\s+/i, '').trim();
+      const parts = stripped.split(/\s+(?:e\s+col[ae]\s+(?:n[ao]s?|em|para|pra|pro|dentro\s+d[ao]s?)|para|pra|pro|dentro\s+d[ao]s?|->|\u2192)\s+/i);
+      if (parts.length >= 2) {
+        return { src: cleanFolderRef(parts[0]), dst: cleanFolderRef(parts.slice(1).join(' para ')), isCopy };
+      }
+      return { src: cleanFolderRef(stripped), dst: '', isCopy };
+    }
+
+    function fmtBytes(b) {
+      if (!b || b <= 0) return '0 KB';
+      if (b < 1024 * 1024) return (b / 1024).toFixed(1).replace('.', ',') + ' KB';
+      if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1).replace('.', ',') + ' MB';
+      return (b / (1024 * 1024 * 1024)).toFixed(2).replace('.', ',') + ' GB';
+    }
+
+    async function resolveMoveFlow(srcQuery, dstQuery, isCopy, meta) {
+      const acao = isCopy ? 'copiar' : 'mover';
+      if (!srcQuery) {
+        pendingChatConfirm = { type: 'move-src', dstQuery, isCopy };
+        addChat('jarvis', `Qual pasta o ${senhor()} deseja ${acao}? (Digite o nome ou cole o caminho)`, [], meta);
+        return;
+      }
+
+      const rSrc = await api('/api/find-folder', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: srcQuery })
+      }).catch(() => ({ ok: false, matches: [] }));
+      const mSrc = (rSrc && rSrc.ok && Array.isArray(rSrc.matches)) ? rSrc.matches : [];
+
+      if (mSrc.length === 0) {
+        pendingChatConfirm = { type: 'move-src', dstQuery, isCopy };
+        addChat('jarvis', `N&atilde;o encontrei a pasta de origem <strong>${srcQuery.replace(/</g, '&lt;')}</strong>, ${senhor()}. Informe outro nome ou cole o caminho completo:`, [], meta);
+        return;
+      }
+      if (mSrc.length > 1) {
+        const lista = mSrc.map((m, i) => `${i + 1}) <code>${m.Path.replace(/</g, '&lt;')}</code>`).join('<br/>');
+        pendingChatConfirm = { type: 'move-pick-src', matches: mSrc, dstQuery, isCopy };
+        addChat('jarvis', `Encontrei mais de uma pasta de origem para <strong>${srcQuery.replace(/</g, '&lt;')}</strong>:<br/>${lista}<br/>Digite o n&uacute;mero da pasta desejada (ex: <strong>1</strong>) ou <strong>cancelar</strong>.`, [], meta);
+        return;
+      }
+      const srcDir = mSrc[0].Path;
+
+      if (!dstQuery) {
+        pendingChatConfirm = { type: 'move-dst', srcDir, isCopy };
+        addChat('jarvis', `Origem encontrada: <code>${srcDir.replace(/</g, '&lt;')}</code>.<br/>Para qual pasta de destino o ${senhor()} deseja ${acao}?`, [], meta);
+        return;
+      }
+
+      const rDst = await api('/api/find-folder', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: dstQuery })
+      }).catch(() => ({ ok: false, matches: [] }));
+      const mDst = (rDst && rDst.ok && Array.isArray(rDst.matches)) ? rDst.matches : [];
+
+      if (mDst.length === 0) {
+        pendingChatConfirm = { type: 'move-dst', srcDir, isCopy };
+        addChat('jarvis', `Origem: <code>${srcDir.replace(/</g, '&lt;')}</code>.<br/>N&atilde;o encontrei a pasta de destino <strong>${dstQuery.replace(/</g, '&lt;')}</strong>, ${senhor()}. Informe outro nome ou cole o caminho completo do destino:`, [], meta);
+        return;
+      }
+      if (mDst.length > 1) {
+        const lista = mDst.map((m, i) => `${i + 1}) <code>${m.Path.replace(/</g, '&lt;')}</code>`).join('<br/>');
+        pendingChatConfirm = { type: 'move-pick-dst', matches: mDst, srcDir, isCopy };
+        addChat('jarvis', `Encontrei mais de uma pasta de destino para <strong>${dstQuery.replace(/</g, '&lt;')}</strong>:<br/>${lista}<br/>Digite o n&uacute;mero do destino desejado (ex: <strong>1</strong>) ou <strong>cancelar</strong>.`, [], meta);
+        return;
+      }
+      const dstParentDir = mDst[0].Path;
+
+      const prev = await api('/api/move/preview', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ srcDir, dstParentDir })
+      }).catch(e => ({ ok: false, error: String(e) }));
+
+      if (!prev || !prev.ok) {
+        pendingChatConfirm = null;
+        addChat('jarvis', `N&atilde;o &eacute; poss&iacute;vel realizar essa opera&ccedil;&atilde;o, ${senhor()}: <code>${String(prev && prev.error ? prev.error : 'erro').replace(/</g, '&lt;')}</code>`, [], meta);
+        return;
+      }
+
+      pendingChatConfirm = { type: 'move-confirm', srcDir, dstParentDir, isCopy };
+      const modoTxt = isCopy ? '<strong>Copiar</strong> (mantendo a pasta original intacta)' : '<strong>Mover / Transferir</strong>';
+      addChat('jarvis',
+        `Pronto para ${acao}, ${senhor()}:<br/>` +
+        `&bull; <strong>Modo:</strong> ${modoTxt}<br/>` +
+        `&bull; <strong>Origem:</strong> <code>${srcDir.replace(/</g, '&lt;')}</code> (${prev.fileCount} arquivo(s), ${fmtBytes(prev.totalBytes)})<br/>` +
+        `&bull; <strong>Destino final:</strong> <code>${String(prev.finalPath).replace(/</g, '&lt;')}</code><br/><br/>` +
+        `Autoriza iniciar agora, ${senhor()}?`,
+        [
+          { label: isCopy ? 'Sim, copiar agora' : 'Sim, transferir agora', cls: 'btn-ok', onClick: () => { if (pendingChatConfirm && pendingChatConfirm.type === 'move-confirm') startMoveInChat(srcDir, dstParentDir, isCopy); } },
+          { label: 'Cancelar', cls: 'btn-warn', onClick: () => { pendingChatConfirm = null; addChat('jarvis', `Opera&ccedil;&atilde;o cancelada, ${senhor()}. Tem algo mais em que eu possa ajudar?`); } }
+        ], meta);
+    }
+
+    async function startMoveInChat(srcDir, dstParentDir, isCopy = false) {
+      pendingChatConfirm = null;
+      JarvisHolo.pulse(1.15, isCopy ? 'COPIANDO' : 'TRANSFERINDO');
+
+      const r = await api('/api/move/start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ srcDir, dstParentDir, copyOnly: !!isCopy })
+      }).catch(e => ({ ok: false, error: String(e) }));
+
+      if (!r || !r.ok) {
+        addChat('jarvis', `Falha ao iniciar, ${senhor()}: <code>${String(r && r.error ? r.error : 'erro').replace(/</g, '&lt;')}</code>`);
+        return;
+      }
+
+      chatMoveRunning = true;
+      const box = $('chatBox');
+      const div = document.createElement('div'); div.className = 'msg jarvis';
+      const av = document.createElement('div'); av.className = 'avatar'; av.textContent = 'J';
+      const content = document.createElement('div'); content.className = 'content';
+      const whoDiv = document.createElement('div'); whoDiv.className = 'who'; whoDiv.textContent = 'J.A.R.V.I.S.';
+      const headDiv = document.createElement('div'); headDiv.className = 'body';
+      const progWrap = document.createElement('div'); progWrap.style.cssText = 'margin:10px 0 6px;';
+      progWrap.innerHTML = `<div class="progress-bg"><div class="progress-fill" style="width:0%"></div></div><div style="font-size:0.78rem; color:var(--muted); margin-top:4px; font-family:Consolas,monospace;">Iniciando...</div>`;
+      const barFill = progWrap.querySelector('.progress-fill');
+      const barLbl = progWrap.querySelector('div:last-child');
+      const linesDiv = document.createElement('div'); linesDiv.style.cssText = 'max-height:150px; overflow-y:auto; margin-top:6px; display:flex; flex-direction:column; gap:4px; font-size:0.86rem;';
+      const footDiv = document.createElement('div'); footDiv.style.cssText = 'margin-top:10px; font-weight:600; color:var(--gold-bright);';
+
+      content.appendChild(whoDiv); content.appendChild(headDiv); content.appendChild(progWrap); content.appendChild(linesDiv); content.appendChild(footDiv);
+      div.appendChild(av); div.appendChild(content);
+      box.appendChild(div);
+      scrollChat();
+
+      let lineQueue = Promise.resolve();
+      const enqueueTyped = (targetEl, html, spd) => {
+        lineQueue = lineQueue.then(() => new Promise(res => {
+          typeHtmlInto(targetEl, html, spd, () => { scrollChat(); res(); });
+        }));
+      };
+
+      const gerundio = isCopy ? 'c&oacute;pia' : 'transfer&ecirc;ncia';
+      enqueueTyped(headDiv, `Iniciando a ${gerundio} de <code>${srcDir.replace(/</g, '&lt;')}</code> para <code>${dstParentDir.replace(/</g, '&lt;')}</code>:`, 9);
+
+      let shownLogs = 0;
+      const poll = async () => {
+        const st = await api('/api/move/status').catch(() => null);
+        if (!st) { chatMoveRunning = false; return; }
+
+        const pct = st.totalBytes > 0 ? Math.min(100, Math.round((st.doneBytes / st.totalBytes) * 100))
+                  : (st.totalFiles > 0 ? Math.min(100, Math.round((st.doneFiles / st.totalFiles) * 100)) : (st.isRunning ? 35 : 100));
+        barFill.style.width = pct + '%';
+        barLbl.textContent = `${st.isRunning ? (isCopy ? 'Copiando' : 'Transferindo') : 'Finalizado'}: ${pct}% (${st.doneFiles}/${st.totalFiles} arquivos • ${fmtBytes(st.doneBytes)} / ${fmtBytes(st.totalBytes)})` + (st.isRunning && st.currentItem ? ` — ${st.currentItem}` : '');
+
+        const logs = Array.isArray(st.logs) ? st.logs : [];
+        for (let i = shownLogs; i < logs.length; i++) {
+          const lineEl = document.createElement('div');
+          linesDiv.appendChild(lineEl);
+          const safeLog = String(logs[i]).replace(/</g, '&lt;');
+          const icon = /^ERRO/i.test(safeLog) ? '<span style="color:var(--danger)">&#10007;</span> ' : '<span style="color:var(--ok)">&#10003;</span> ';
+          enqueueTyped(lineEl, icon + safeLog, 7);
+        }
+        shownLogs = logs.length;
+
+        if (st.isRunning) {
+          JarvisHolo.pulse(0.7, isCopy ? 'COPIANDO' : 'TRANSFERINDO');
+          setTimeout(poll, 300);
+        } else {
+          chatMoveRunning = false;
+          if (st.errorMessage) {
+            enqueueTyped(footDiv, `N&atilde;o foi poss&iacute;vel concluir a ${gerundio}, ${senhor()}: <code>${String(st.errorMessage).replace(/</g, '&lt;')}</code><br/><br/>Tem algo mais em que eu possa ajudar, ${senhor()}?`, 9);
+          } else {
+            const escFinal = String(st.finalPath || '').replace(/</g, '&lt;');
+            const msgFinal = isCopy
+              ? `C&oacute;pia conclu&iacute;da, ${senhor()}! <strong>${st.doneFiles}</strong> arquivo(s) (${fmtBytes(st.doneBytes)}) copiados para <code>${escFinal}</code> (pasta original mantida).`
+              : `Transfer&ecirc;ncia conclu&iacute;da, ${senhor()}! <strong>${st.doneFiles}</strong> arquivo(s) (${fmtBytes(st.doneBytes)}) movidos para <code>${escFinal}</code>.`;
+            enqueueTyped(footDiv,
+              `${msgFinal} <em>(Se precisar reverter, basta digitar <strong>desfazer</strong>.)</em><br/><br/>Tem algo mais em que eu possa ajudar, ${senhor()}?`,
+              9);
+          }
+        }
+      };
+      setTimeout(poll, 250);
+    }
 
     function formatTiffLogLine(raw) {
       const s = String(raw || '').replace(/</g, '&lt;');
-      let m = s.match(/^OK\s*\([^)]*\):\s*(.+?)\s*\(([\d.,]+\s*KB)\)$/i);
-      if (m) return `<span style="color:var(--ok)">&#10003; Convertido</span> &bull; <code>${m[1]}</code> &mdash; <strong>${m[2]}</strong>`;
-      m = s.match(/^Re-encode\s*\(([^)]*)\):\s*(.+?)\s*\(([\d.,]+\s*KB)\)$/i);
-      if (m) return `<span style="color:var(--gold-bright)">&#10003; Convertido (${m[1]})</span> &bull; <code>${m[2]}</code> &mdash; <strong>${m[3]}</strong>`;
+      let m = s.match(/^OK\s*\([^)]*\):\s*(.+?)\s*&gt;\s*(.+?)\s*\(([\d.,]+\s*KB)\)$/i)
+           || s.match(/^OK\s*\([^)]*\):\s*(.+?)\s*-\&gt;\s*(.+?)\s*\(([\d.,]+\s*KB)\)$/i);
+      if (m) return `<span style="color:var(--ok)">&#10003; Convertido</span> &bull; <code>${m[1]}</code> &rarr; <strong><code>${m[2]}</code></strong> (${m[3]})`;
+      m = s.match(/^Re-encode\s*\(([^)]*)\):\s*(.+?)\s*-\&gt;\s*(.+?)\s*\(([\d.,]+\s*KB)\)$/i);
+      if (m) return `<span style="color:var(--gold-bright)">&#10003; Convertido (${m[1]})</span> &bull; <code>${m[2]}</code> &rarr; <strong><code>${m[3]}</code></strong> (${m[4]})`;
       if (/^ERRO/i.test(s)) return `<span style="color:var(--danger)">&#10007; ${s}</span>`;
       return s;
     }
@@ -2990,7 +3672,7 @@ $htmlTemplate = @'
         return;
       }
 
-      // Cria bolha viva do J.A.R.V.I.S. no chat que digita cada arquivo conforme e convertido
+      // Bolha compacta ao vivo: mantem o progresso e a resposta final sempre visiveis acima da barra
       chatTiffRunning = true;
       const box = $('chatBox');
       const div = document.createElement('div'); div.className = 'msg jarvis';
@@ -2998,47 +3680,69 @@ $htmlTemplate = @'
       const content = document.createElement('div'); content.className = 'content';
       const whoDiv = document.createElement('div'); whoDiv.className = 'who'; whoDiv.textContent = 'J.A.R.V.I.S.';
       const headDiv = document.createElement('div'); headDiv.className = 'body';
-      const linesDiv = document.createElement('div'); linesDiv.style.cssText = 'margin-top:8px; display:flex; flex-direction:column; gap:4px; font-size:0.86rem;';
-      const footDiv = document.createElement('div'); footDiv.style.cssText = 'margin-top:10px; font-weight:600; color:var(--gold-bright);';
 
-      content.appendChild(whoDiv); content.appendChild(headDiv); content.appendChild(linesDiv); content.appendChild(footDiv);
-      div.appendChild(av); div.appendChild(content);
+      const progWrap = document.createElement('div');
+      progWrap.style.cssText = 'margin:10px 0 8px;';
+      progWrap.innerHTML = `<div class="progress-bg"><div class="progress-fill" style="width:0%"></div></div><div style="font-size:0.78rem; color:var(--gold-bright); margin-top:4px; font-family:Consolas,monospace;">Iniciando convers&atilde;o...</div>`;
+      const barFill = progWrap.querySelector('.progress-fill');
+      const barLbl = progWrap.querySelector('div:last-child');
+
+      const linesDiv = document.createElement('div');
+      linesDiv.style.cssText = 'max-height:155px; overflow-y:auto; padding:8px 10px; border-radius:8px; background:rgba(0,0,0,0.45); border:1px solid var(--border); display:flex; flex-direction:column; gap:3px; font-size:0.82rem;';
+
+      const footDiv = document.createElement('div');
+      footDiv.style.cssText = 'margin-top:10px; font-weight:600; color:var(--gold-bright);';
+
+      content.appendChild(whoDiv);
+      content.appendChild(headDiv);
+      content.appendChild(progWrap);
+      content.appendChild(linesDiv);
+      content.appendChild(footDiv);
+      div.appendChild(av);
+      div.appendChild(content);
       box.appendChild(div);
       scrollChat();
 
-      let lineQueue = Promise.resolve();
-      const enqueueTyped = (targetEl, html, spd) => {
-        lineQueue = lineQueue.then(() => new Promise(res => {
-          typeHtmlInto(targetEl, html, spd, () => { scrollChat(); res(); });
-        }));
-      };
-
       const escSrc = srcDir.replace(/</g, '&lt;');
-      enqueueTyped(headDiv, `Autoriza&ccedil;&atilde;o recebida, ${senhor()}. Convertendo <strong>${expectedCount || ''}</strong> arquivo(s) TIFF de <code>${escSrc}</code>:`, 10);
+      await new Promise(res => typeHtmlInto(headDiv, `Autoriza&ccedil;&atilde;o recebida, ${senhor()}. Convertendo <strong>${expectedCount || ''}</strong> arquivo(s) TIFF de <code>${escSrc}</code>:`, 9, res));
+      scrollChat();
 
       let shownLogs = 0;
       const poll = async () => {
         const st = await api('/api/tiff/status').catch(() => null);
         if (!st) { chatTiffRunning = false; return; }
+
+        const total = st.total || expectedCount || 0;
+        const done = st.done || 0;
+        const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+        barFill.style.width = pct + '%';
+        barLbl.textContent = `${st.isRunning ? 'Convertendo' : 'Finalizado'}: ${done}/${total} TIFF(s) (${pct}%) • ${st.converted} JPG(s) gerados` + (st.errors > 0 ? ` • Erros: ${st.errors}` : '');
+
         const logs = Array.isArray(st.logs) ? st.logs : [];
-        for (let i = shownLogs; i < logs.length; i++) {
-          const lineEl = document.createElement('div');
-          linesDiv.appendChild(lineEl);
-          enqueueTyped(lineEl, formatTiffLogLine(logs[i]), 7);
+        if (logs.length > shownLogs) {
+          const frag = document.createDocumentFragment();
+          for (let i = shownLogs; i < logs.length; i++) {
+            const lineEl = document.createElement('div');
+            lineEl.innerHTML = formatTiffLogLine(logs[i]);
+            frag.appendChild(lineEl);
+          }
+          linesDiv.appendChild(frag);
+          linesDiv.scrollTop = linesDiv.scrollHeight;
+          shownLogs = logs.length;
         }
-        shownLogs = logs.length;
+        scrollChat();
 
         if (st.isRunning) {
           JarvisHolo.pulse(0.65, 'CONVERTENDO');
-          setTimeout(poll, 350);
+          setTimeout(poll, 300);
         } else {
           chatTiffRunning = false;
           const escDst = String(st.destPath || '').replace(/</g, '&lt;');
-          const summary = `Convers&atilde;o conclu&iacute;da, ${senhor()}: <strong>${st.done}/${st.total}</strong> TIFF(s) processados, <strong>${st.converted}</strong> JPG(s) gerados (re-encode: ${st.reencoded}, erros: ${st.errors}).<br/>Destino: <code>${escDst}</code><br/><br/>Precisa de algo mais, ${senhor()}?`;
-          enqueueTyped(footDiv, summary, 10);
+          const summary = `Convers&atilde;o conclu&iacute;da, ${senhor()}: <strong>${done}/${total}</strong> TIFF(s) processados, <strong>${st.converted}</strong> JPG(s) salvos como <code>Doc (1).jpg ... Doc (${st.converted}).jpg</code> (re-encode: ${st.reencoded}, erros: ${st.errors}).<br/>Pasta criada ao lado da origem: <code>${escDst}</code><br/><br/>Precisa de algo mais, ${senhor()}?`;
+          typeHtmlInto(footDiv, summary, 9, () => scrollChat());
         }
       };
-      setTimeout(poll, 350);
+      setTimeout(poll, 250);
     }
 
     async function previewRenameInChat(parentDir, baseName, startNum, meta) {
@@ -3245,14 +3949,68 @@ $htmlTemplate = @'
         return;
       }
 
+      if (intent === 'move') {
+        const parsed = parseMoveCommand(txt);
+        if (!parsed.src && !parsed.dst) {
+          pendingChatConfirm = { type: 'move-src', isCopy: parsed.isCopy };
+          addChat('jarvis', `Qual pasta o ${senhor()} deseja ${parsed.isCopy ? 'copiar' : 'mover/transferir'}? (Digite o nome da pasta ou cole o caminho)`, [], meta);
+          return;
+        }
+        await resolveMoveFlow(parsed.src, parsed.dst, parsed.isCopy, meta);
+        return;
+      }
+
+      if (intent === 'conferente') {
+        let q = pathFound;
+        if (!q) {
+          const mPasta = txt.match(/(?:pasta|diretorio|diret\u00f3rio)\s+(?:"([^"]+)"|'([^']+)'|(.+?))(?=\s+(?:para|em|pra|no|na|com|e\s+)\b|[.,;!?]|$)/i);
+          if (mPasta) {
+            q = (mPasta[1] || mPasta[2] || mPasta[3] || '').trim();
+          } else {
+            const mRel = txt.match(/\b((?:relacao|rela\u00e7\u00e3o|caixa)\s+[^\s,;!?]+(?:\s+\d+)?)/i);
+            if (mRel) q = mRel[1].trim();
+          }
+        }
+        if (q) {
+          const res = await api('/api/find-folder', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ query: q }) }).catch(() => ({ ok: false, matches: [] }));
+          const ms = (res && res.ok && Array.isArray(res.matches)) ? res.matches : [];
+          if (ms.length === 1) {
+            const p = ms[0].Path;
+            addChat('jarvis', `Encontrei <code>${p.replace(/</g, '&lt;')}</code>. Posso carregar no <strong>Conferente de Docs (OCR + MLP)</strong>:`, [
+              { label: 'Abrir no Conferente', cls: 'btn-cyan', onClick: async () => { showPanel('conferente'); await cfLoadPath(p); } }
+            ], meta);
+            return;
+          }
+          if (ms.length > 1) {
+            const btns = ms.slice(0, 4).map(m => ({
+              label: m.Name,
+              cls: 'btn-cyan',
+              onClick: async () => { showPanel('conferente'); await cfLoadPath(m.Path); }
+            }));
+            const lista = ms.map((m, i) => `${i + 1}) <code>${m.Path.replace(/</g, '&lt;')}</code>`).join('<br/>');
+            addChat('jarvis', `Encontrei mais de uma pasta para <strong>${q.replace(/</g, '&lt;')}</strong>:<br/>${lista}<br/>Escolha qual deseja abrir no Conferente:`, btns, meta);
+            return;
+          }
+          addChat('jarvis', `N&atilde;o localizei automaticamente a pasta <strong>${q.replace(/</g, '&lt;')}</strong>, ${senhor()}. Selecione manualmente no Conferente:`, [
+            { label: 'Abrir Conferente e Escolher Pasta', cls: 'btn-cyan', onClick: () => { showPanel('conferente'); $('cfBtnPick').click(); } }
+          ], meta);
+          return;
+        }
+        addChat('jarvis', `M&oacute;dulo <strong>Conferente de Docs (OCR + MLP)</strong> pronto, ${senhor()}.`, [
+          { label: 'Abrir Conferente', cls: 'btn-cyan', onClick: () => showPanel('conferente') }
+        ], meta);
+        return;
+      }
+
       const talk = jarvisSmallTalk(low, txt);
       if (talk) { addChat('jarvis', talk.html, talk.actions || [], meta); return; }
 
-      addChat('jarvis', pick(JV_FALLBACK) + '<br/>No momento domino: <strong>1) Renumerar pastas</strong>, <strong>2) Planilha &times; Pastas</strong>, <strong>3) Converter TIFF Kodak</strong> e <strong>4) Buscar JPG corrompido</strong>.', [
+      addChat('jarvis', pick(JV_FALLBACK) + '<br/>No momento domino: <strong>1) Renumerar pastas</strong>, <strong>2) Planilha &times; Pastas</strong>, <strong>3) Converter TIFF Kodak</strong>, <strong>4) Buscar JPG corrompido</strong> e <strong>5) Conferente de Docs</strong>.', [
         { label: '1. Renumerar', onClick: () => showPanel('rename') },
         { label: '2. Planilha', onClick: () => showPanel('excel') },
         { label: '3. TIFF Kodak', onClick: () => showPanel('tiff') },
-        { label: '4. JPG Corrompido', onClick: () => showPanel('corrupt') }
+        { label: '4. JPG Corrompido', onClick: () => showPanel('corrupt') },
+        { label: '5. Conferente', onClick: () => showPanel('conferente') }
       ], meta);
     }
 
@@ -3273,23 +4031,35 @@ $htmlTemplate = @'
           return;
         }
 
-        // Comando digitado para desfazer a ultima renomeacao
+        // Comando digitado para interromper transferencia em andamento
+        if (chatMoveRunning && /^(parar|pare|cancela|cancelar|stop|interromper)\b/.test(low.trim())) {
+          await api('/api/move/stop', { method: 'POST' }).catch(() => {});
+          addChat('jarvis', `Solicita&ccedil;&atilde;o de parada enviada, ${senhor()}. Interrompendo a transfer&ecirc;ncia...`);
+          return;
+        }
+
+        // Comando digitado para desfazer a ultima transferencia ou renomeacao
         if (/^(desfazer|desfaca|reverter|voltar nomes)\b/.test(low.trim())) {
           JarvisHolo.pulse(0.9, 'DESFAZENDO');
+          const rm = await api('/api/move/undo', { method: 'POST' }).catch(() => ({ ok: false }));
+          if (rm && rm.ok) {
+            addChat('jarvis', `Desfeito, ${senhor()}: a pasta <strong><code>${String(rm.folderName || '').replace(/</g, '&lt;')}</code></strong> voltou para o local de origem.<br/><br/>Tem algo mais em que eu possa ajudar, ${senhor()}?`);
+            return;
+          }
           const ru = await api('/api/rename/undo', { method: 'POST' }).catch(e => ({ ok: false, error: String(e) }));
           if (ru && ru.ok) {
-            addChat('jarvis', `Desfeito, ${senhor()}: <strong>${ru.renamed}</strong> pasta(s) voltaram ao nome anterior.<br/><br/>Precisa de algo mais, ${senhor()}?`);
+            addChat('jarvis', `Desfeito, ${senhor()}: <strong>${ru.renamed}</strong> pasta(s) voltaram ao nome anterior.<br/><br/>Tem algo mais em que eu possa ajudar, ${senhor()}?`);
           } else {
-            addChat('jarvis', `N&atilde;o h&aacute; renomea&ccedil;&atilde;o recente para desfazer, ${senhor()}` + (ru && ru.error ? ` (<code>${String(ru.error).replace(/</g, '&lt;')}</code>)` : '') + `.`);
+            addChat('jarvis', `N&atilde;o h&aacute; transfer&ecirc;ncia ou renomea&ccedil;&atilde;o recente para desfazer, ${senhor()}.`);
           }
           return;
         }
 
-        // Se ha uma confirmacao pendente no chat (TIFF ou Renomear)
+        // Se ha uma confirmacao pendente no chat
         if (pendingChatConfirm) {
           const cleanResp = low.replace(/[!?.,;]+/g, ' ').trim();
           const isCancel = /^(nao|n|cancela|cancelar|deixa|esquece|parar)\b/.test(cleanResp);
-          const isYes = /^(sim|s|autorizo|pode|pode converter|pode renomear|pode ir|ok|okay|confirmo|manda bala|vai|claro|com certeza|iniciar|converter|renomear)\b/.test(cleanResp);
+          const isYes = /^(sim|s|autorizo|pode|pode converter|pode renomear|pode copiar|pode transferir|pode ir|ok|okay|confirmo|manda bala|vai|claro|com certeza|iniciar|converter|renomear|copiar|transferir)\b/.test(cleanResp);
 
           if (pendingChatConfirm.type === 'tiff') {
             if (isYes) { const p = pendingChatConfirm; await startTiffInChat(p.srcDir, p.count); return; }
@@ -3387,6 +4157,47 @@ $htmlTemplate = @'
               return;
             }
             if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Renomea&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+          } else if (pendingChatConfirm.type === 'move-src') {
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Opera&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+            const p = pendingChatConfirm; pendingChatConfirm = null;
+            await resolveMoveFlow(cleanFolderRef(txt), p.dstQuery || '', !!p.isCopy, null);
+            return;
+          } else if (pendingChatConfirm.type === 'move-dst') {
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Opera&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+            const p = pendingChatConfirm; pendingChatConfirm = null;
+            await resolveMoveFlow(p.srcDir, cleanFolderRef(txt), !!p.isCopy, null);
+            return;
+          } else if (pendingChatConfirm.type === 'move-pick-src') {
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Opera&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+            const mIdx = cleanResp.match(/(\d+)/);
+            if (mIdx) {
+              const idx = parseInt(mIdx[1], 10) - 1;
+              if (idx >= 0 && idx < pendingChatConfirm.matches.length) {
+                const chosen = pendingChatConfirm.matches[idx].Path;
+                const dstQ = pendingChatConfirm.dstQuery || '';
+                const ic = !!pendingChatConfirm.isCopy;
+                pendingChatConfirm = null;
+                await resolveMoveFlow(chosen, dstQ, ic, null);
+                return;
+              }
+            }
+          } else if (pendingChatConfirm.type === 'move-pick-dst') {
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Opera&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+            const mIdx = cleanResp.match(/(\d+)/);
+            if (mIdx) {
+              const idx = parseInt(mIdx[1], 10) - 1;
+              if (idx >= 0 && idx < pendingChatConfirm.matches.length) {
+                const chosen = pendingChatConfirm.matches[idx].Path;
+                const srcD = pendingChatConfirm.srcDir;
+                const ic = !!pendingChatConfirm.isCopy;
+                pendingChatConfirm = null;
+                await resolveMoveFlow(srcD, chosen, ic, null);
+                return;
+              }
+            }
+          } else if (pendingChatConfirm.type === 'move-confirm') {
+            if (isYes) { const p = pendingChatConfirm; await startMoveInChat(p.srcDir, p.dstParentDir, !!p.isCopy); return; }
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Opera&ccedil;&atilde;o cancelada, ${senhor()}. Tem algo mais em que eu possa ajudar?`); return; }
           }
           pendingChatConfirm = null;
         }
@@ -3587,7 +4398,8 @@ $htmlTemplate = @'
     function renderTiffSummary() {
       const src = $('tifSrc').value.trim();
       if (!src || lastTifPreviewCount <= 0) return;
-      const dst = $('tifDst').value.trim() || (src.replace(/[\\\/]+$/, '') + '\\jpg');
+      const cleanSrc = src.replace(/[\\\/]+$/, '');
+      const dst = $('tifDst').value.trim() || (cleanSrc + '-jpg (ao lado da pasta m\u00e3e, como Doc (1).jpg...)');
       const lim = $('tifLimit').value || '999';
       const qual = $('tifQual').value || '80';
       const maxW = parseInt($('tifMaxW').value || '0', 10);
@@ -3732,6 +4544,324 @@ $htmlTemplate = @'
     $('btnCorStop').addEventListener('click', () => api('/api/corrupt/stop', { method: 'POST' }));
     $('btnCorExport').addEventListener('click', () => { window.location.href = `/api/corrupt/export?token=${TOKEN}`; });
 
+// ==================== MODULO 5: CONFERENTE DE DOCS (v7.1) ====================
+    let cfRelacao = '', cfCaixas = {}, cfResults = [], cfTab = 'all';
+    let cfPollTimer = null, cfActiveItem = null, cfShowGuide = true, cfZoom = 1, cfBaseW = 0;
+
+    const cfDefTh = Math.min(8, Math.max(2, (navigator.hardwareConcurrency || 4)));
+    $('cfRngThreads').value = cfDefTh; $('cfValThreads').textContent = cfDefTh;
+    $('cfRngThreads').addEventListener('input', () => $('cfValThreads').textContent = $('cfRngThreads').value);
+    $('cfRngStreakH').addEventListener('input', () => $('cfValStreakH').textContent = $('cfRngStreakH').value + '%');
+    $('cfRngStreakC').addEventListener('input', () => $('cfValStreakC').textContent = $('cfRngStreakC').value);
+    $('cfRngBlank').addEventListener('input', () => $('cfValBlank').textContent = parseFloat($('cfRngBlank').value).toFixed(2) + '%');
+
+    function cfFmtTime(sec) {
+      if (!isFinite(sec) || sec < 0) return '--:--';
+      const s = Math.round(sec), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+      const p = n => String(n).padStart(2, '0');
+      return h > 0 ? `${h}h ${p(m)}m ${p(r)}s` : `${p(m)}:${p(r)}`;
+    }
+
+    function cfUpdatePills(st) {
+      const tag = st.mlpActive ? 'MLP Ativa' : 'MLP';
+      let txt = `${tag}: ${st.brainSamples || 0} licoes`;
+      if (st.brainSuppressed > 0) txt += ` | ${st.brainSuppressed} FP evitados`;
+      if (st.brainFlagged > 0) txt += ` | ${st.brainFlagged} pegos`;
+      $('cfBrainPill').textContent = txt;
+      if (typeof st.undoCount === 'number') {
+        $('cfBtnUndo').disabled = st.undoCount <= 0;
+        $('cfBtnUndo').textContent = st.undoCount > 0 ? `Desfazer (${st.undoCount})` : 'Desfazer (Z)';
+      }
+      const op = $('cfOcrPill');
+      if (st.ocrErrors > 0) { op.className = 'cf-pill err'; op.textContent = `ERRO OCR (${st.ocrErrors})`; }
+      else if (st.ocrCalls > 0) { op.className = 'cf-pill ok'; op.textContent = `${st.ocrStatus} | ${st.ocrNonEmpty}/${st.ocrCalls}`; }
+      else if (st.ocrStatus) { op.className = st.ocrStatus.includes('Indispon') ? 'cf-pill err' : 'cf-pill ok'; op.textContent = st.ocrStatus; }
+    }
+    api('/api/conf/status?since=0').then(cfUpdatePills).catch(() => {});
+
+    function cfApplyFolderRes(res) {
+      if (!res || res.cancelled) return;
+      cfRelacao = res.relacaoName;
+      $('cfRelacaoPath').textContent = res.relacaoPath;
+      cfCaixas = res.caixas || {};
+      const keys = Object.keys(cfCaixas).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const box = $('cfCaixasList'); box.innerHTML = '';
+      if (keys.length === 0) {
+        box.innerHTML = '<span style="color:var(--warn); grid-column:1/-1;">Nenhum JPG encontrado.</span>';
+        $('cfBtnStart').disabled = true; return;
+      }
+      keys.forEach(cx => {
+        const l = document.createElement('label'); l.className = 'cf-caixa-item';
+        l.innerHTML = `<input type="checkbox" class="cf-chk-cx" value="${cx.replace(/"/g, '&quot;')}" checked /> <span>${cx} (${cfCaixas[cx]})</span>`;
+        box.appendChild(l);
+      });
+      $('cfCaixasToggle').style.display = 'inline-block';
+      box.onchange = cfUpdateSelCount;
+      cfUpdateSelCount();
+    }
+
+    async function cfLoadPath(path) {
+      const r = await api('/api/conf/load-path', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path }) });
+      cfApplyFolderRes(r);
+    }
+
+    $('cfBtnPick').addEventListener('click', async () => {
+      $('cfBtnPick').disabled = true;
+      try { cfApplyFolderRes(await api('/api/conf/pick-folder', { method: 'POST' })); }
+      finally { $('cfBtnPick').disabled = false; }
+    });
+    $('cfBtnAll').addEventListener('click', () => { document.querySelectorAll('.cf-chk-cx').forEach(c => c.checked = true); cfUpdateSelCount(); });
+    $('cfBtnNone').addEventListener('click', () => { document.querySelectorAll('.cf-chk-cx').forEach(c => c.checked = false); cfUpdateSelCount(); });
+    function cfUpdateSelCount() {
+      let t = 0; document.querySelectorAll('.cf-chk-cx:checked').forEach(c => t += (cfCaixas[c.value] || 0));
+      $('cfStTotal').textContent = t; $('cfBtnStart').disabled = t === 0;
+    }
+
+    document.querySelectorAll('[data-cftab]').forEach(b => b.addEventListener('click', () => {
+      document.querySelectorAll('[data-cftab]').forEach(x => x.classList.remove('active'));
+      b.classList.add('active'); cfTab = b.dataset.cftab; cfRenderTable();
+    }));
+
+    function cfMatchTab(r) {
+      if (cfTab === 'virado') return r.IsVirado;
+      if (cfTab === 'risco') return r.HasStreak;
+      if (cfTab === 'branco') return r.IsBlank;
+      return true;
+    }
+    function cfRecalc() {
+      const v = cfResults.filter(r => r.IsVirado).length;
+      const ri = cfResults.filter(r => r.HasStreak).length;
+      const b = cfResults.filter(r => r.IsBlank).length;
+      $('cfStVir').textContent = v; $('cfStRis').textContent = ri; $('cfStBra').textContent = b;
+      $('cfCntAll').textContent = cfResults.length; $('cfCntVir').textContent = v; $('cfCntRis').textContent = ri; $('cfCntBra').textContent = b;
+    }
+    function cfBuildRow(item) {
+      const tr = document.createElement('tr');
+      let b = '';
+      if (item.IsVirado) b += item.SavedAuto ? '<span class="badge b-ok">Girado &#10003;</span>' : '<span class="badge b-virado">Virado</span>';
+      if (item.HasStreak) b += '<span class="badge b-miss">Com Risco</span>';
+      if (item.IsBlank) b += '<span class="badge b-extra">Em Branco</span>';
+      tr.innerHTML = `<td>${item.Caixa}</td><td>${item.Pasta}</td><td><strong>${item.Name}</strong></td><td>${b}</td><td style="color:var(--muted); font-size:0.8rem;">${item.Details}</td><td><button class="cf-vbtn btn-cyan" style="padding:4px 10px; font-size:0.78rem;">Visualizar</button></td>`;
+      tr.style.cursor = 'pointer';
+      tr.addEventListener('click', () => cfOpenModal(item));
+      return tr;
+    }
+    function cfRenderTable() {
+      const tb = $('cfBody'), list = cfResults.filter(cfMatchTab);
+      if (list.length === 0) { tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted); text-align:center; padding:22px;">Nenhuma ocorr&ecirc;ncia nesta categoria.</td></tr>'; return; }
+      const f = document.createDocumentFragment(); list.forEach(it => f.appendChild(cfBuildRow(it)));
+      tb.innerHTML = ''; tb.appendChild(f);
+    }
+
+    $('cfBtnStart').addEventListener('click', async () => {
+      const sel = [...document.querySelectorAll('.cf-chk-cx:checked')].map(c => c.value);
+      if (sel.length === 0) return;
+      cfResults = []; cfRenderTable();
+      $('cfBtnStart').disabled = true; $('cfBtnPick').disabled = true; $('cfBtnStop').disabled = false; $('cfBtnExport').disabled = true;
+      $('cfProgWrap').style.display = ''; $('cfProgFill').style.width = '0%';
+      JarvisHolo.setPaused(true);
+
+      await api('/api/conf/start', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({
+          caixas: sel, threads: parseInt($('cfRngThreads').value, 10),
+          checkOrientation: $('cfChkOrient').checked, checkHandwritten: $('cfChkHand').checked,
+          useBrain: $('cfChkBrain').checked, autoSave: $('cfChkAuto').checked,
+          minStreakPct: parseInt($('cfRngStreakH').value, 10) / 100,
+          streakContrast: parseInt($('cfRngStreakC').value, 10),
+          checkHorizontal: $('cfChkHoriz').checked, blankLimitPct: parseFloat($('cfRngBlank').value)
+        })
+      });
+      if (cfPollTimer) clearInterval(cfPollTimer);
+      cfPollTimer = setInterval(cfPoll, 300);
+    });
+    $('cfBtnStop').addEventListener('click', () => { $('cfBtnStop').disabled = true; api('/api/conf/stop', { method: 'POST' }); });
+
+    async function cfPoll() {
+      const st = await api('/api/conf/status?since=' + cfResults.length);
+      const news = Array.isArray(st.newResults) ? st.newResults : (st.newResults ? [st.newResults] : []);
+      if (news.length > 0) { cfResults.push(...news); cfRenderTable(); }
+      $('cfStTotal').textContent = st.total; $('cfStDone').textContent = st.done;
+      cfRecalc(); cfUpdatePills(st);
+
+      const pct = st.total > 0 ? Math.round((st.done / st.total) * 100) : 0;
+      $('cfProgPct').textContent = pct + '%'; $('cfProgFill').style.width = pct + '%';
+      $('cfEtaElap').textContent = cfFmtTime(st.elapsedSec);
+      if (st.done > 0 && st.elapsedSec > 0.15) {
+        const spd = st.done / st.elapsedSec, rem = Math.max(0, st.total - st.done);
+        $('cfEtaSpd').textContent = spd.toFixed(1).replace('.', ',') + ' docs/s';
+        $('cfEtaRem').textContent = rem === 0 ? 'Concluido!' : '~ ' + cfFmtTime(rem / spd);
+      }
+      if (st.isRunning) {
+        $('cfProgTxt').textContent = `Verificando (${st.done}/${st.total}): ${st.lastLabel || ''}`;
+      } else {
+        clearInterval(cfPollTimer); cfPollTimer = null;
+        const full = await api('/api/conf/status?since=0');
+        cfResults = Array.isArray(full.newResults) ? full.newResults : (full.newResults ? [full.newResults] : []);
+        cfRecalc(); cfRenderTable(); cfUpdatePills(full);
+        $('cfBtnStart').disabled = false; $('cfBtnPick').disabled = false; $('cfBtnStop').disabled = true; $('cfBtnExport').disabled = cfResults.length === 0;
+        $('cfProgTxt').textContent = st.stopRequested ? `Interrompido (${st.done}/${st.total}).` : `Concluido (${st.done} docs em ${cfFmtTime(st.elapsedSec)})!`;
+        if (!cfActiveItem) JarvisHolo.setPaused(false);
+      }
+    }
+
+    // Modal Visualizador + Tela Cheia + Desfazer
+    const cfMImg = $('cfMImg'), cfMBody = $('cfMBody');
+    function cfApplyZoom(z) {
+      cfZoom = Math.min(4.5, Math.max(0.4, z)); if (!cfBaseW) return;
+      cfMImg.style.width = Math.round(cfBaseW * cfZoom) + 'px'; cfMImg.style.height = 'auto';
+      $('cfZLbl').textContent = Math.round(cfZoom * 100) + '%';
+    }
+    function cfFitImg() {
+      const nw = cfMImg.naturalWidth || 800, nh = cfMImg.naturalHeight || 1000;
+      const sc = Math.min(Math.max(200, cfMBody.clientWidth - 24) / nw, Math.max(200, cfMBody.clientHeight - 24) / nh);
+      cfBaseW = Math.max(200, Math.round(nw * sc)); cfZoom = 1;
+      cfMImg.style.width = cfBaseW + 'px'; cfMImg.style.height = 'auto'; $('cfZLbl').textContent = '100%';
+    }
+    function cfSyncFs() {
+      const fs = !!document.fullscreenElement || $('cfModalBox').classList.contains('is-fs');
+      $('cfModalBg').classList.toggle('is-fs', fs); $('cfModalBox').classList.toggle('is-fs', fs);
+      $('cfBtnFs').textContent = fs ? 'Sair Tela Cheia (F)' : 'Tela Cheia (F)';
+      if (cfActiveItem) setTimeout(cfFitImg, 80);
+    }
+    function cfToggleFs() {
+      if (!document.fullscreenElement) {
+        if ($('cfModalBg').requestFullscreen) $('cfModalBg').requestFullscreen().catch(() => { $('cfModalBox').classList.toggle('is-fs'); cfSyncFs(); });
+        else { $('cfModalBox').classList.toggle('is-fs'); cfSyncFs(); }
+      } else document.exitFullscreen().catch(() => {});
+    }
+    document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) $('cfModalBox').classList.remove('is-fs'); else $('cfModalBox').classList.add('is-fs'); cfSyncFs(); });
+    window.addEventListener('resize', () => { if (cfActiveItem) cfFitImg(); });
+    $('cfBtnFs').addEventListener('click', cfToggleFs);
+    $('cfZIn').addEventListener('click', () => cfApplyZoom(cfZoom + 0.35));
+    $('cfZOut').addEventListener('click', () => cfApplyZoom(cfZoom - 0.35));
+    $('cfZFit').addEventListener('click', cfFitImg);
+    cfMBody.addEventListener('wheel', e => { e.preventDefault(); cfApplyZoom(cfZoom + (e.deltaY < 0 ? 0.25 : -0.25)); }, { passive: false });
+
+let cfIsDragging = false, cfDragStartX = 0, cfDragStartY = 0, cfStartScrollL = 0, cfStartScrollT = 0;
+cfMBody.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  cfIsDragging = true;
+  cfMBody.classList.add('dragging');
+  cfDragStartX = e.clientX;
+  cfDragStartY = e.clientY;
+  cfStartScrollL = cfMBody.scrollLeft;
+  cfStartScrollT = cfMBody.scrollTop;
+});
+window.addEventListener('mousemove', e => {
+  if (!cfIsDragging) return;
+  e.preventDefault();
+  cfMBody.scrollLeft = cfStartScrollL - (e.clientX - cfDragStartX);
+  cfMBody.scrollTop = cfStartScrollT - (e.clientY - cfDragStartY);
+});
+window.addEventListener('mouseup', () => {
+  if (!cfIsDragging) return;
+  cfIsDragging = false;
+  cfMBody.classList.remove('dragging');
+});
+
+    function cfOpenModal(item) {
+      cfActiveItem = item; cfShowGuide = true; JarvisHolo.setPaused(true);
+      const list = cfResults.filter(cfMatchTab), idx = list.indexOf(item);
+      $('cfMTitle').textContent = `${item.Name} (${idx + 1}/${list.length})`;
+      $('cfMSub').textContent = `${cfRelacao} > ${item.Caixa} > ${item.Pasta}`;
+      $('cfMReason').textContent = item.Details; $('cfMStatus').textContent = '';
+      $('cfBtnPrev').disabled = idx <= 0; $('cfBtnNext').disabled = idx < 0 || idx >= list.length - 1;
+      const g = $('cfMGuide'), bg = $('cfBtnGuide');
+      if (item.HasStreak) {
+        bg.style.display = 'inline-block'; bg.textContent = 'Ocultar Guia';
+        g.className = item.StreakAxis === 'H' ? 'cf-guide-h' : 'cf-guide-v';
+        g.style.left = item.StreakAxis === 'H' ? '0' : (item.StreakPosPct * 100) + '%';
+        g.style.top = item.StreakAxis === 'H' ? (item.StreakPosPct * 100) + '%' : '0';
+        g.style.display = 'block';
+      } else { bg.style.display = 'none'; g.style.display = 'none'; }
+      $('cfModalBg').classList.add('open');
+      cfMImg.onload = cfFitImg;
+      cfMImg.src = `/api/conf/image?id=${item.Id}&token=${TOKEN}&t=${Date.now()}`;
+    }
+    function cfCloseModal() {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      $('cfModalBox').classList.remove('is-fs'); $('cfModalBg').classList.remove('is-fs'); $('cfModalBg').classList.remove('open');
+      cfActiveItem = null; if (!cfPollTimer) JarvisHolo.setPaused(false);
+    }
+    function cfNav(step) { if (!cfActiveItem) return; const l = cfResults.filter(cfMatchTab), nx = l[l.indexOf(cfActiveItem) + step]; if (nx) cfOpenModal(nx); }
+    $('cfBtnPrev').addEventListener('click', () => cfNav(-1));
+    $('cfBtnNext').addEventListener('click', () => cfNav(1));
+    $('cfBtnClose').addEventListener('click', cfCloseModal);
+    $('cfBtnGuide').addEventListener('click', () => { cfShowGuide = !cfShowGuide; $('cfMGuide').style.display = cfShowGuide ? 'block' : 'none'; $('cfBtnGuide').textContent = cfShowGuide ? 'Ocultar Guia' : 'Mostrar Guia'; });
+
+    async function cfFeedback(isFP) {
+      if (!cfActiveItem) return;
+      const it = cfActiveItem, lBefore = cfResults.filter(cfMatchTab), idx = lBefore.indexOf(it);
+      $('cfMStatus').textContent = 'Treinando...';
+      const r = await api('/api/conf/feedback', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id: it.Id, isFalsePositive: isFP }) });
+      if (r.ok) {
+        cfUpdatePills(r);
+        if (isFP) {
+          cfResults = cfResults.filter(x => x.Id !== it.Id); cfRecalc(); cfRenderTable();
+          const lAfter = cfResults.filter(cfMatchTab);
+          if (lAfter.length === 0) cfCloseModal(); else cfOpenModal(lAfter[Math.min(idx, lAfter.length - 1)]);
+        } else {
+          $('cfMStatus').textContent = 'Confirmado!';
+          const nx = lBefore[idx + 1]; if (nx) setTimeout(() => cfOpenModal(nx), 200);
+        }
+      }
+    }
+    async function cfUndo() {
+      if ($('cfBtnUndo').disabled) return;
+      const r = await api('/api/conf/undo-feedback', { method: 'POST' });
+      if (r.ok) {
+        cfUpdatePills(r);
+        if (r.restoredAlert) {
+          if (!cfResults.some(x => x.Id === r.restoredAlert.Id)) { cfResults.push(r.restoredAlert); cfResults.sort((a, b) => a.Id - b.Id); }
+          cfRecalc(); cfRenderTable();
+          const t = cfResults.find(x => x.Id === r.restoredAlert.Id);
+          if (t) { cfOpenModal(t); $('cfMStatus').textContent = 'Ultimo clique desfeito!'; }
+        }
+      }
+    }
+    async function cfRotate(deg) {
+      if (!cfActiveItem) return;
+      $('cfMStatus').textContent = 'Salvando...';
+      const r = await api('/api/conf/rotate', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id: cfActiveItem.Id, degrees: deg }) });
+      if (r.ok) { cfActiveItem.SavedAuto = true; cfRenderTable(); cfMImg.src = `/api/conf/image?id=${cfActiveItem.Id}&token=${TOKEN}&t=${Date.now()}`; $('cfMStatus').textContent = `Salvo (${deg} graus)!`; }
+    }
+    $('cfBtnFP').addEventListener('click', () => cfFeedback(true));
+    $('cfBtnTP').addEventListener('click', () => cfFeedback(false));
+    $('cfBtnUndo').addEventListener('click', cfUndo);
+    $('cfRotL').addEventListener('click', () => cfRotate(270));
+    $('cfRotR').addEventListener('click', () => cfRotate(90));
+    $('cfRot180').addEventListener('click', () => cfRotate(180));
+    $('cfBtnExport').addEventListener('click', () => { window.location.href = `/api/conf/export?token=${TOKEN}`; });
+
+    $('cfBtnTeach').addEventListener('click', () => { $('cfTeachSt').textContent = ''; $('cfTeachBg').classList.add('open'); });
+    $('cfTeachClose').addEventListener('click', () => $('cfTeachBg').classList.remove('open'));
+    async function cfTeach(cat) {
+      $('cfTeachSt').textContent = 'Selecione o JPG...';
+      const r = await api('/api/conf/teach-missed', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ category: cat, minStreakPct: parseInt($('cfRngStreakH').value, 10) / 100, streakContrast: parseInt($('cfRngStreakC').value, 10), blankLimitPct: parseFloat($('cfRngBlank').value) })
+      });
+      if (r.cancelled) { $('cfTeachSt').textContent = 'Cancelado.'; return; }
+      if (r.ok) { cfUpdatePills(r); $('cfTeachSt').textContent = `Aprendido (${cat})! Total: ${r.brainSamples} licoes.`; }
+    }
+    $('cfTeachVir').addEventListener('click', () => cfTeach('virado'));
+    $('cfTeachRis').addEventListener('click', () => cfTeach('risco'));
+
+    document.addEventListener('keydown', e => {
+      if (!cfActiveItem) return;
+      if (e.key === 'Escape') { if (!document.fullscreenElement) cfCloseModal(); }
+      else if (e.key === 'f' || e.key === 'F') { e.preventDefault(); cfToggleFs(); }
+      else if (e.key === 'z' || e.key === 'Z') { e.preventDefault(); cfUndo(); }
+      else if (e.key === 'ArrowLeft') cfNav(-1);
+      else if (e.key === 'ArrowRight') cfNav(1);
+      else if (e.key === ' ') { e.preventDefault(); cfFeedback(true); }
+      else if (e.key === 'Enter') { e.preventDefault(); cfFeedback(false); }
+      else if (e.key === 'a' || e.key === 'A') cfRotate(270);
+      else if (e.key === 'd' || e.key === 'D') cfRotate(90);
+      else if (e.key === 'w' || e.key === 'W') cfRotate(180);
+    });
     $('btnShutdown').addEventListener('click', async () => {
       if (confirm('Encerrar o J.A.R.V.I.S.?')) {
         await api('/api/shutdown', { method: 'POST' }).catch(() => {});
@@ -3764,16 +4894,17 @@ $tiffWorker = {
         try {
             $path = $job[0]
             $itemDst = $job[1]
+            $outBaseName = $job[2]
             if (-not [System.IO.Directory]::Exists($itemDst)) {
                 [System.IO.Directory]::CreateDirectory($itemDst) | Out-Null
             }
             $State.LastItem = [System.IO.Path]::GetFileName($path)
-            [JarvisCore]::ConvertSingleTiff($path, $itemDst, $Quality, $MaxW, $LimitKB, $State)
+            [JarvisCore]::ConvertSingleTiff($path, $itemDst, $outBaseName, $Quality, $MaxW, $LimitKB, $State)
         } catch {
             [System.Threading.Interlocked]::Increment([ref]$State.Errors) | Out-Null
             $State.AddLog("ERRO em $([System.IO.Path]::GetFileName($job[0])): $($_.Exception.Message)")
         } finally {
-            [System.Threading.Interlocked]::Increment([ref]$State.Done) | Out-Null
+            $State.IncrementDone()
         }
     }
 }
@@ -3797,9 +4928,11 @@ $corruptWorker = {
 # ==============================================================================
 $tiffState = New-Object TiffJobState
 $corruptState = New-Object CorruptJobState
+$moveState = New-Object MoveJobState
 $script:LastExcelReport = $null
 $script:TiffPool = $null; $script:TiffJobs = @()
 $script:CorPool = $null;  $script:CorJobs = @()
+$script:MovePool = $null; $script:MoveJobs = @()
 
 function Cleanup-Jobs($poolRef, $jobsRef) {
     if ($null -ne $poolRef.Value) {
@@ -3825,6 +4958,12 @@ function Poll-BackgroundJobs {
         foreach ($j in $script:CorJobs) { if (-not $j.Async.IsCompleted) { $all = $false; break } }
         if ($all) { $corruptState.IsRunning = $false; Cleanup-Jobs ([ref]$script:CorPool) ([ref]$script:CorJobs) }
     }
+	if ($moveState.IsRunning -and $script:MoveJobs.Count -gt 0) {
+        $all = $true
+        foreach ($j in $script:MoveJobs) { if (-not $j.Async.IsCompleted) { $all = $false; break } }
+        if ($all) { $moveState.IsRunning = $false; Cleanup-Jobs ([ref]$script:MovePool) ([ref]$script:MoveJobs) }
+    }
+    Check-ConfCompletion
 }
 
 $port = 8790; $listener = $null
@@ -3864,6 +5003,11 @@ try {
             if ($tokHdr -ne $script:SessionToken -and $tokQry -ne $script:SessionToken) {
                 $req.SendBytes(403, 'text/plain', [byte[]]@(), $null); continue
             }
+        }
+
+        if ($req.Path.StartsWith('/api/conf/')) {
+            Handle-ConferenteApi $req
+            continue
         }
 
         switch ($req.Path) {
@@ -3957,28 +5101,39 @@ try {
                     $src = ([string]$b.srcDir).TrimEnd('\', '/')
                     if (-not (Test-Path $src)) { throw "Pasta de origem nao encontrada: $src" }
                     $customDst = if ([string]::IsNullOrWhiteSpace($b.dstDir)) { '' } else { ([string]$b.dstDir).TrimEnd('\', '/') }
-                    $displayDst = if ($customDst) { $customDst } else { (Join-Path $src 'jpg') + ' (ou \jpg em cada subpasta)' }
+
+                    $rootFolderName = Split-Path -Leaf $src
+                    $parentOfSrc = Split-Path -Parent $src
+                    if ($customDst) {
+                        $finalDst = Join-Path $customDst ($rootFolderName + '-jpg')
+                    } elseif (-not [string]::IsNullOrEmpty($parentOfSrc)) {
+                        $finalDst = Join-Path $parentOfSrc ($rootFolderName + '-jpg')
+                    } else {
+                        $finalDst = Join-Path $src 'jpg'
+                    }
 
                     $files = @(Get-ChildItem -Path $src -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
                         ($_.Extension -ieq '.tif' -or $_.Extension -ieq '.tiff') -and
-                        ($_.Directory.Name -ine 'jpg')
+                        ($_.Directory.Name -ine 'jpg') -and
+                        ($_.Directory.Name -notlike '*-jpg')
                     })
+
+                    $q = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string[]]'
+                    $sortedFiles = @($files | Sort-Object {
+                        $rel = $_.FullName.Substring($src.Length).TrimStart('\', '/')
+                        [Regex]::Replace($rel, '\d+', { param($m) $m.Value.PadLeft(12, '0') })
+                    })
+                    $seq = 1
+                    foreach ($f in $sortedFiles) {
+                        $q.Enqueue([string[]]@($f.FullName, $finalDst, "Doc ($seq)"))
+                        $seq++
+                    }
+
                     Cleanup-Jobs ([ref]$script:TiffPool) ([ref]$script:TiffJobs)
                     $tiffState = New-Object TiffJobState
-                    $tiffState.Total = $files.Count; $tiffState.DestPath = $displayDst; $tiffState.IsRunning = ($files.Count -gt 0)
+                    $tiffState.Total = $files.Count; $tiffState.DestPath = $finalDst; $tiffState.IsRunning = ($files.Count -gt 0)
 
                     if ($files.Count -gt 0) {
-                        $q = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string[]]'
-                        foreach ($f in $files) {
-                            $fileDir = $f.DirectoryName.TrimEnd('\', '/')
-                            if ($customDst) {
-                                $relSub = if ($fileDir.Length -gt $src.Length) { $fileDir.Substring($src.Length).TrimStart('\', '/') } else { '' }
-                                $itemDst = if ($relSub) { Join-Path $customDst $relSub } else { $customDst }
-                            } else {
-                                $itemDst = Join-Path $fileDir 'jpg'
-                            }
-                            $q.Enqueue([string[]]@($f.FullName, $itemDst))
-                        }
                         $th = [Math]::Max(1, [Math]::Min(10, [Math]::Min($files.Count, [int]$b.threads)))
                         $script:TiffPool = [RunspaceFactory]::CreateRunspacePool(1, $th); $script:TiffPool.Open()
                         $script:TiffJobs = @()
@@ -4052,6 +5207,60 @@ try {
                     $req.SendText('application/json', (@{ ok = $true; matches = @($found) } | ConvertTo-Json -Depth 4 -Compress))
                 } catch { $req.SendText('application/json', (@{ ok = $false; error = $_.Exception.Message; matches = @() } | ConvertTo-Json -Compress)) }
             }
+            '/api/move/preview' {
+                try {
+                    $b = $req.BodyText | ConvertFrom-Json
+                    $src = ([string]$b.srcDir).TrimEnd('\', '/')
+                    $dstParent = ([string]$b.dstParentDir).TrimEnd('\', '/')
+                    if (-not (Test-Path $src)) { throw "Pasta de origem nao encontrada: $src" }
+                    if (-not (Test-Path $dstParent)) { throw "Pasta de destino nao encontrada: $dstParent" }
+                    $folderName = Split-Path -Leaf $src
+                    $finalPath = Join-Path $dstParent $folderName
+                    if ($src -ieq $finalPath) { throw "A pasta ja esta dentro desse destino." }
+                    if ($finalPath.StartsWith($src + '\', [System.StringComparison]::OrdinalIgnoreCase)) { throw "Nao e possivel mover uma pasta para dentro dela mesma." }
+                    if (Test-Path $finalPath) { throw "Ja existe uma pasta chamada '$folderName' no destino ($finalPath)." }
+                    $st = [JarvisCore]::InspectFolderStats($src)
+                    $req.SendText('application/json', (@{
+                        ok = $true; srcDir = $src; dstParentDir = $dstParent; finalPath = $finalPath; folderName = $folderName
+                        fileCount = $st[0]; totalBytes = $st[1]; dirCount = $st[2]
+                    } | ConvertTo-Json -Compress))
+                } catch { $req.SendText('application/json', (@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)) }
+            }
+            '/api/move/start' {
+                try {
+                    $b = $req.BodyText | ConvertFrom-Json
+                    $src = ([string]$b.srcDir).TrimEnd('\', '/')
+                    $dstParent = ([string]$b.dstParentDir).TrimEnd('\', '/')
+                    Cleanup-Jobs ([ref]$script:MovePool) ([ref]$script:MoveJobs)
+                    $moveState = New-Object MoveJobState
+                    $moveState.SrcPath = $src
+                    $moveState.DstParentPath = $dstParent
+                    $moveState.CopyOnly = [bool]$b.copyOnly
+                    $moveState.IsRunning = $true
+
+                    $script:MovePool = [RunspaceFactory]::CreateRunspacePool(1, 1); $script:MovePool.Open()
+                    $ps = [PowerShell]::Create(); $ps.RunspacePool = $script:MovePool
+                    $null = $ps.AddScript({ param($St) [JarvisCore]::ExecuteMoveJob($St) }).AddArgument($moveState)
+                    $script:MoveJobs = @([PSCustomObject]@{ PS = $ps; Async = $ps.BeginInvoke() })
+                    $req.SendText('application/json', '{"ok":true}')
+                } catch { $req.SendText('application/json', (@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)) }
+            }
+            '/api/move/status' {
+                $p = @{
+                    isRunning = $moveState.IsRunning; totalFiles = $moveState.TotalFiles; doneFiles = $moveState.DoneFiles
+                    totalBytes = $moveState.TotalBytes; doneBytes = $moveState.DoneBytes; currentItem = $moveState.CurrentItem
+                    finalPath = $moveState.FinalPath; errorMessage = $moveState.ErrorMessage; logs = @($moveState.GetLogsSnapshot())
+                } | ConvertTo-Json -Depth 4 -Compress
+                $req.SendText('application/json', $p)
+            }
+            '/api/move/stop' { $moveState.StopRequested = $true; $req.SendText('application/json', '{"ok":true}') }
+            '/api/move/undo' {
+                try {
+                    $res = [JarvisCore]::UndoLastMove()
+                    if ($res.StartsWith("OK:")) { $req.SendText('application/json', (@{ ok = $true; folderName = $res.Substring(3) } | ConvertTo-Json -Compress)) }
+                    else { $req.SendText('application/json', (@{ ok = $false; error = $res } | ConvertTo-Json -Compress)) }
+                } catch { $req.SendText('application/json', (@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)) }
+            }
             '/api/prefs' {
                 try {
                     $b = $req.BodyText | ConvertFrom-Json
@@ -4082,13 +5291,15 @@ try {
                 } | ConvertTo-Json -Depth 3 -Compress
                 $req.SendText('application/json', $res)
             }
-            '/api/shutdown' { $tiffState.StopRequested = $true; $corruptState.StopRequested = $true; $req.SendText('application/json', '{"ok":true}'); $running = $false }
+            '/api/shutdown' { $tiffState.StopRequested = $true; $corruptState.StopRequested = $true; $moveState.StopRequested = $true; Stop-ConfModule; $req.SendText('application/json', '{"ok":true}'); $running = $false }
             default { $req.SendBytes(404, 'text/plain', [byte[]]@(), $null) }
         }
     }
 } finally {
     Cleanup-Jobs ([ref]$script:TiffPool) ([ref]$script:TiffJobs)
     Cleanup-Jobs ([ref]$script:CorPool) ([ref]$script:CorJobs)
+    Cleanup-Jobs ([ref]$script:MovePool) ([ref]$script:MoveJobs)
+    Stop-ConfModule
     try { $listener.Stop() } catch {}
     Write-Host "J.A.R.V.I.S. encerrado." -ForegroundColor Gray
 }
