@@ -142,6 +142,18 @@ public class FolderMatch
     public int TiffCount;
 }
 
+public class RenameGroupItem
+{
+    public string Name;
+    public int FileCount;
+}
+
+public class RenameGroup
+{
+    public string BaseName;
+    public List<RenameGroupItem> Folders = new List<RenameGroupItem>();
+}
+
 public static class JarvisCore
 {
     private const string DefaultBaseDir = @"G:\Yuri\Pastas Geovani\Conferência";
@@ -153,12 +165,40 @@ public static class JarvisCore
         int cnt = 0;
         try
         {
-            string[] files = Directory.GetFiles(dir);
-            for (int i = 0; i < files.Length; i++)
+            Queue<KeyValuePair<string, int>> q = new Queue<KeyValuePair<string, int>>();
+            q.Enqueue(new KeyValuePair<string, int>(dir, 0));
+            int dirsVisited = 0;
+            while (q.Count > 0 && dirsVisited < 1500)
             {
-                string ext = Path.GetExtension(files[i]);
-                if (ext != null && (ext.Equals(".tif", StringComparison.OrdinalIgnoreCase) || ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase)))
-                    cnt++;
+                KeyValuePair<string, int> cur = q.Dequeue();
+                string d = cur.Key;
+                int depth = cur.Value;
+                dirsVisited++;
+                try
+                {
+                    string[] files = Directory.GetFiles(d);
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        string ext = Path.GetExtension(files[i]);
+                        if (ext != null && (ext.Equals(".tif", StringComparison.OrdinalIgnoreCase) || ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase)))
+                            cnt++;
+                    }
+                }
+                catch { }
+                if (depth < 6)
+                {
+                    try
+                    {
+                        string[] subs = Directory.GetDirectories(d);
+                        for (int i = 0; i < subs.Length; i++)
+                        {
+                            string sn = Path.GetFileName(subs[i]);
+                            if (string.IsNullOrEmpty(sn) || sn.Equals("jpg", StringComparison.OrdinalIgnoreCase) || IsSystemSkipDir(sn)) continue;
+                            q.Enqueue(new KeyValuePair<string, int>(subs[i], depth + 1));
+                        }
+                    }
+                    catch { }
+                }
             }
         }
         catch { }
@@ -397,6 +437,103 @@ public static class JarvisCore
             }
         }
         return a.Length.CompareTo(b.Length);
+    }
+
+    private static int CountFilesQuick(string dir)
+    {
+        int cnt = 0;
+        try
+        {
+            cnt += Directory.GetFiles(dir).Length;
+            if (cnt == 0)
+            {
+                string[] subs = Directory.GetDirectories(dir);
+                for (int i = 0; i < subs.Length; i++)
+                {
+                    try { cnt += Directory.GetFiles(subs[i]).Length; } catch { }
+                    if (cnt > 0) break;
+                }
+            }
+        }
+        catch { }
+        return cnt;
+    }
+
+    public static List<RenameGroup> ScanRenameGroups(string parentDir, string separator)
+    {
+        List<RenameGroup> result = new List<RenameGroup>();
+        if (string.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir)) return result;
+
+        string sep = string.IsNullOrEmpty(separator) ? "-" : separator;
+        Regex trailingNum = new Regex(Regex.Escape(sep) + @"\d+$");
+        string[] dirs = Directory.GetDirectories(parentDir);
+        Array.Sort(dirs, delegate(string p1, string p2) { return NaturalCompare(Path.GetFileName(p1), Path.GetFileName(p2)); });
+
+        Dictionary<string, RenameGroup> map = new Dictionary<string, RenameGroup>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < dirs.Length; i++)
+        {
+            string name = Path.GetFileName(dirs[i]);
+            if (string.IsNullOrEmpty(name) || IsSystemSkipDir(name)) continue;
+            int fc = CountFilesQuick(dirs[i]);
+            if (fc <= 0) continue;
+
+            string baseName = trailingNum.Replace(name, "");
+            if (string.IsNullOrEmpty(baseName)) baseName = name;
+
+            RenameGroup grp;
+            if (!map.TryGetValue(baseName, out grp))
+            {
+                grp = new RenameGroup();
+                grp.BaseName = baseName;
+                map[baseName] = grp;
+                result.Add(grp);
+            }
+            RenameGroupItem gi = new RenameGroupItem();
+            gi.Name = name;
+            gi.FileCount = fc;
+            grp.Folders.Add(gi);
+        }
+        return result;
+    }
+
+    public static List<RenameItem> PreviewRenameGroup(string parentDir, string baseName, int startNum, string separator, bool onlyWithFiles)
+    {
+        List<RenameItem> plan = new List<RenameItem>();
+        if (string.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir) || string.IsNullOrWhiteSpace(baseName)) return plan;
+
+        string sep = string.IsNullOrEmpty(separator) ? "-" : separator;
+        Regex trailingNum = new Regex(Regex.Escape(sep) + @"\d+$");
+        string targetBase = baseName.Trim();
+
+        string[] dirs = Directory.GetDirectories(parentDir);
+        List<string> matched = new List<string>();
+        for (int i = 0; i < dirs.Length; i++)
+        {
+            string name = Path.GetFileName(dirs[i]);
+            if (string.IsNullOrEmpty(name) || IsSystemSkipDir(name)) continue;
+            string itemBase = trailingNum.Replace(name, "");
+            if (!itemBase.Equals(targetBase, StringComparison.OrdinalIgnoreCase)) continue;
+            if (onlyWithFiles && CountFilesQuick(dirs[i]) <= 0) continue;
+            matched.Add(dirs[i]);
+        }
+
+        matched.Sort(delegate(string p1, string p2) { return NaturalCompare(Path.GetFileName(p1), Path.GetFileName(p2)); });
+
+        for (int i = 0; i < matched.Count; i++)
+        {
+            string oldPath = matched[i];
+            string oldName = Path.GetFileName(oldPath);
+            string newName = targetBase + sep + (startNum + i).ToString();
+
+            RenameItem item = new RenameItem();
+            item.OldName = oldName;
+            item.NewName = newName;
+            item.OldPath = oldPath;
+            item.NewPath = Path.Combine(parentDir, newName);
+            item.Changed = !string.Equals(oldName, newName, StringComparison.Ordinal);
+            plan.Add(item);
+        }
+        return plan;
     }
 
     public static List<RenameItem> PreviewRenameFolders(string parentDir, string filterPrefix, string newPrefix, int startNum, string separator, bool firstNoSuffix, int padDigits)
@@ -1362,6 +1499,16 @@ $htmlTemplate = @'
     }
     .msg code { background: rgba(245, 158, 11, 0.14); color: #fde68a; padding: 1px 5px; border-radius: 4px; font-family: Consolas, monospace; font-size: 0.84rem; word-break: break-all; }
     .msg-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; animation: msgIn 0.25s ease-out; }
+    .msg-fb { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; opacity: 0.78; transition: opacity 0.15s; }
+    .msg-fb:hover { opacity: 1; }
+    .fb-btn {
+      background: rgba(255,255,255,0.03); border: 1px solid rgba(245,158,11,0.22);
+      color: var(--muted); padding: 3px 9px; border-radius: 99px; font-size: 0.76rem; cursor: pointer;
+    }
+    .fb-btn:hover { border-color: var(--gold-bright); color: var(--gold-bright); }
+    .fb-btn.ok { border-color: var(--ok); color: #6ee7b7; background: rgba(16,185,129,0.16); }
+    .fb-btn.bad { border-color: var(--danger); color: #fca5a5; background: rgba(239,68,68,0.16); }
+    .fb-note { font-size: 0.74rem; color: var(--muted); font-family: Consolas, monospace; }
     .typing-cursor {
       display: inline-block; width: 8px; height: 1em; margin-left: 2px;
       vertical-align: -2px; background: var(--gold-bright); border-radius: 1px;
@@ -2407,7 +2554,49 @@ $htmlTemplate = @'
     let chatQueue = Promise.resolve();
     const scrollChat = () => { const s = $('chatScroll'); s.scrollTop = s.scrollHeight; };
 
-    function addChat(who, html, actions = []) {
+    // Aprendizado local por feedback (Joinha / Negativo) - salva apenas palavras genericas de intencao (sem dados sensiveis)
+    const JarvisBrain = (() => {
+      const KEY = 'jarvisBrainV1';
+      const STOP = new Set(['que','para','pra','com','sem','por','dos','das','nos','nas','uma','uns','umas','esse','essa','este','esta','aqui','ali','quero','preciso','favor','pode','fazer','faca','pasta','pastas','arquivo','arquivos','documento','documentos','jarvis','senhor','meu','minha','seus','suas']);
+      let weights = {};
+      try { const raw = localStorage.getItem(KEY); if (raw) weights = JSON.parse(raw) || {}; } catch (e) { weights = {}; }
+      function save() { try { localStorage.setItem(KEY, JSON.stringify(weights)); } catch (e) {} }
+      function tokens(low) {
+        // Ignora caminhos, numeros e identificadores com underline (nomes de caixas/clientes)
+        const clean = (low || '').replace(/[a-z]:\\[^\s]+|\\\\[^\s]+/gi, ' ');
+        return Array.from(new Set(
+          clean.split(/[\s.,;!?()\[\]"']+/)
+            .filter(w => /^[a-z]{3,18}$/.test(w) && !STOP.has(w))
+        ));
+      }
+      return {
+        learn(low, intent, delta) {
+          if (!intent) return;
+          const toks = tokens(low);
+          for (const w of toks) {
+            if (!weights[w]) weights[w] = {};
+            weights[w][intent] = Math.max(-6, Math.min(12, (weights[w][intent] || 0) + delta));
+          }
+          save();
+        },
+        predict(low) {
+          const toks = tokens(low);
+          const scores = {};
+          for (const w of toks) {
+            const map = weights[w];
+            if (!map) continue;
+            for (const k in map) scores[k] = (scores[k] || 0) + map[k];
+          }
+          let best = '', bestVal = 2;
+          for (const k in scores) {
+            if (scores[k] > bestVal) { bestVal = scores[k]; best = k; }
+          }
+          return best;
+        }
+      };
+    })();
+
+    function addChat(who, html, actions = [], meta = null) {
       const box = $('chatBox');
       const welcome = $('chatWelcome');
       if (welcome) welcome.remove();
@@ -2427,14 +2616,61 @@ $htmlTemplate = @'
         div.appendChild(content);
         box.appendChild(div);
         const appendActions = () => {
-          if (actions.length === 0) return;
-          const actDiv = document.createElement('div'); actDiv.className = 'msg-actions';
-          actions.forEach(a => {
-            const b = document.createElement('button'); b.textContent = a.label; b.className = a.cls || '';
-            b.addEventListener('click', a.onClick);
-            actDiv.appendChild(b);
-          });
-          content.appendChild(actDiv);
+          if (actions.length > 0) {
+            const actDiv = document.createElement('div'); actDiv.className = 'msg-actions';
+            actions.forEach(a => {
+              const b = document.createElement('button'); b.textContent = a.label; b.className = a.cls || '';
+              b.addEventListener('click', a.onClick);
+              actDiv.appendChild(b);
+            });
+            content.appendChild(actDiv);
+          }
+          if (who !== 'user' && meta && meta.userTxt) {
+            const fb = document.createElement('div'); fb.className = 'msg-fb';
+            const bUp = document.createElement('button'); bUp.className = 'fb-btn'; bUp.innerHTML = '&#128077; Boa resposta'; bUp.title = 'Aprovar resposta (ensina o J.A.R.V.I.S.)';
+            const bDn = document.createElement('button'); bDn.className = 'fb-btn'; bDn.innerHTML = '&#128078; Errou'; bDn.title = 'Corrigir resposta (ensina o J.A.R.V.I.S.)';
+            const note = document.createElement('span'); note.className = 'fb-note';
+            const fixWrap = document.createElement('div'); fixWrap.className = 'msg-actions'; fixWrap.style.display = 'none';
+
+            bUp.addEventListener('click', () => {
+              bUp.classList.add('ok'); bDn.classList.remove('bad');
+              bUp.disabled = true; bDn.disabled = true;
+              fixWrap.style.display = 'none';
+              if (meta.intent) JarvisBrain.learn(meta.low, meta.intent, 2);
+              note.textContent = 'Obrigado! Reforcei esse padr\u00e3o.';
+            });
+
+            bDn.addEventListener('click', () => {
+              bDn.classList.add('bad'); bUp.classList.remove('ok');
+              note.textContent = 'Qual a\u00e7\u00e3o voc\u00ea queria?';
+              fixWrap.innerHTML = '';
+              fixWrap.style.display = 'flex';
+              const opts = [
+                ['tiff', 'Converter TIFF -> JPG'],
+                ['rename', 'Renumerar Pastas'],
+                ['excel', 'Planilha x Pastas'],
+                ['corrupt', 'Buscar JPG Corrompido'],
+                ['talk', 'Apenas Conversa']
+              ];
+              opts.forEach(([id, lbl]) => {
+                const ob = document.createElement('button'); ob.textContent = lbl; ob.className = 'fb-btn';
+                ob.addEventListener('click', () => {
+                  bUp.disabled = true; bDn.disabled = true;
+                  if (meta.intent && meta.intent !== id) JarvisBrain.learn(meta.low, meta.intent, -2);
+                  JarvisBrain.learn(meta.low, id, 4);
+                  fixWrap.style.display = 'none';
+                  note.textContent = 'Aprendido (' + lbl + '). Executando agora...';
+                  executeIntent(id, meta.userTxt, meta.low, meta.pathFound);
+                });
+                fixWrap.appendChild(ob);
+              });
+              scrollChat();
+            });
+
+            fb.appendChild(bUp); fb.appendChild(bDn); fb.appendChild(note);
+            content.appendChild(fb);
+            content.appendChild(fixWrap);
+          }
           scrollChat();
         };
         return { bodyDiv, appendActions };
@@ -2703,42 +2939,231 @@ $htmlTemplate = @'
       return null;
     }
 
-    async function handleChatCommand(raw) {
-      try {
-        const txt = raw.trim();
-        if (!txt) return;
-        addChat('user', txt.replace(/</g, '&lt;'));
-        $('chatInput').value = '';
-        JarvisHolo.pulse(1.0, 'ANALISANDO');
+    function detectIntent(low) {
+      // 1) Verifica primeiro se o usuario ja ensinou um padrao forte via feedback
+      const learned = JarvisBrain.predict(low);
+      if (learned) return learned;
 
-        const low = txt.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-        const pathFound = extractPath(txt);
+      // 2) Conversao TIFF -> JPG (aceita converta, converter, tiif, tiff, transforme...)
+      if (/(\bti+f+\b|kodak|\bconver[ts]\w*|transform\w*.*(?:ti+f+|jpg|jpeg|doc|arquiv|imag)|passar.*jpg|mudar.*jpg)/.test(low)) return 'tiff';
+      // 3) JPG Corrompido
+      if (/(corromp|quebrad|defeit|danific|0\s*kb|vazio)/.test(low)) return 'corrupt';
+      // 4) Planilha x Pastas
+      if (/(planilha|excel|xlsx|csv|bater|conferir.*caixa|cruzar)/.test(low)) return 'excel';
+      // 5) Renumerar Pastas (so casa "pasta -3" quando numero e isolado, sem confundir com "pasta 1_022022_CAIXA")
+      if (/(renom|renumer|sequenc|comec\w*.*pasta|pasta.*comec\w*|trocar nome|\bpasta\s+-?\d+(?=$|[\s.,;!?]))/.test(low)) return 'rename';
 
-      if (/(renom|renumer|sequenc|comec.*pasta|pasta.*comec|pasta\s+-?\d+|trocar nome)/.test(low)) {
-        const mPref = txt.match(/(?:prefixo|pref|nome)\s+([^\s,;]+)/i);
-        const mStart = low.match(/(?:comec\w*|inici\w*|partir|apartir)\s+(?:n[ao]s?\s+|d[ao]s?\s+|em\s+)?(?:pasta\s+)?-?(\d+)/i)
-                    || low.match(/pasta\s+-?(\d+)/i);
-        if (pathFound) $('renDir').value = pathFound;
-        if (mPref) { $('renFilter').value = mPref[1]; $('renNewPrefix').value = mPref[1]; }
-        else { $('renFilter').value = ''; $('renNewPrefix').value = ''; }
-        if (mStart) {
-          $('renStart').value = mStart[1];
-          $('renFirstNoSuf').checked = false;
-        }
+      return 'talk';
+    }
 
-        const info = `Preparei o m&oacute;dulo <strong>Renumerar Pastas</strong>` +
-          (pathFound ? ` em <code>${pathFound}</code>` : '') +
-          (mPref ? `, prefixo <code>${mPref[1]}</code>` : '') +
-          (mStart ? `, iniciando em <strong>${mStart[1]}</strong>` : '') + `.`;
+    let pendingChatConfirm = null;
+    let chatTiffRunning = false;
 
-        addChat('jarvis', info + ' Posso simular a pr&eacute;via antes de renomear:', [
-          { label: 'Abrir e Simular', cls: 'btn-cyan', onClick: () => { showPanel('rename'); if ($('renDir').value) previewRename(); } },
-          { label: 'Escolher Pasta Agora', onClick: async () => { const p = await pickFolderInto('renDir', 'Escolha a pasta pai'); if (p) { showPanel('rename'); previewRename(); } } }
-        ]);
+    function formatTiffLogLine(raw) {
+      const s = String(raw || '').replace(/</g, '&lt;');
+      let m = s.match(/^OK\s*\([^)]*\):\s*(.+?)\s*\(([\d.,]+\s*KB)\)$/i);
+      if (m) return `<span style="color:var(--ok)">&#10003; Convertido</span> &bull; <code>${m[1]}</code> &mdash; <strong>${m[2]}</strong>`;
+      m = s.match(/^Re-encode\s*\(([^)]*)\):\s*(.+?)\s*\(([\d.,]+\s*KB)\)$/i);
+      if (m) return `<span style="color:var(--gold-bright)">&#10003; Convertido (${m[1]})</span> &bull; <code>${m[2]}</code> &mdash; <strong>${m[3]}</strong>`;
+      if (/^ERRO/i.test(s)) return `<span style="color:var(--danger)">&#10007; ${s}</span>`;
+      return s;
+    }
+
+    async function startTiffInChat(srcDir, expectedCount) {
+      pendingChatConfirm = null;
+      $('tifSrc').value = srcDir;
+      JarvisHolo.pulse(1.15, 'CONVERTENDO');
+
+      const r = await api('/api/tiff/start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          srcDir, dstDir: $('tifDst').value.trim(),
+          limitKB: parseInt($('tifLimit').value || '999', 10),
+          quality: parseInt($('tifQual').value || '80', 10),
+          maxWidth: parseInt($('tifMaxW').value || '0', 10),
+          threads: parseInt($('tifThreads').value || '4', 10)
+        })
+      }).catch(e => ({ ok: false, error: String(e) }));
+
+      if (!r || !r.ok) {
+        addChat('jarvis', 'N&atilde;o foi poss&iacute;vel iniciar a convers&atilde;o, senhor: <code>' + String(r && r.error ? r.error : 'erro desconhecido').replace(/</g, '&lt;') + '</code>');
         return;
       }
 
-      if (/(tif|tiff|kodak|convert|transform.*(?:tif|jpg|doc|arquiv))/.test(low)) {
+      // Cria bolha viva do J.A.R.V.I.S. no chat que digita cada arquivo conforme e convertido
+      chatTiffRunning = true;
+      const box = $('chatBox');
+      const div = document.createElement('div'); div.className = 'msg jarvis';
+      const av = document.createElement('div'); av.className = 'avatar'; av.textContent = 'J';
+      const content = document.createElement('div'); content.className = 'content';
+      const whoDiv = document.createElement('div'); whoDiv.className = 'who'; whoDiv.textContent = 'J.A.R.V.I.S.';
+      const headDiv = document.createElement('div'); headDiv.className = 'body';
+      const linesDiv = document.createElement('div'); linesDiv.style.cssText = 'margin-top:8px; display:flex; flex-direction:column; gap:4px; font-size:0.86rem;';
+      const footDiv = document.createElement('div'); footDiv.style.cssText = 'margin-top:10px; font-weight:600; color:var(--gold-bright);';
+
+      content.appendChild(whoDiv); content.appendChild(headDiv); content.appendChild(linesDiv); content.appendChild(footDiv);
+      div.appendChild(av); div.appendChild(content);
+      box.appendChild(div);
+      scrollChat();
+
+      let lineQueue = Promise.resolve();
+      const enqueueTyped = (targetEl, html, spd) => {
+        lineQueue = lineQueue.then(() => new Promise(res => {
+          typeHtmlInto(targetEl, html, spd, () => { scrollChat(); res(); });
+        }));
+      };
+
+      const escSrc = srcDir.replace(/</g, '&lt;');
+      enqueueTyped(headDiv, `Autoriza&ccedil;&atilde;o recebida, ${senhor()}. Convertendo <strong>${expectedCount || ''}</strong> arquivo(s) TIFF de <code>${escSrc}</code>:`, 10);
+
+      let shownLogs = 0;
+      const poll = async () => {
+        const st = await api('/api/tiff/status').catch(() => null);
+        if (!st) { chatTiffRunning = false; return; }
+        const logs = Array.isArray(st.logs) ? st.logs : [];
+        for (let i = shownLogs; i < logs.length; i++) {
+          const lineEl = document.createElement('div');
+          linesDiv.appendChild(lineEl);
+          enqueueTyped(lineEl, formatTiffLogLine(logs[i]), 7);
+        }
+        shownLogs = logs.length;
+
+        if (st.isRunning) {
+          JarvisHolo.pulse(0.65, 'CONVERTENDO');
+          setTimeout(poll, 350);
+        } else {
+          chatTiffRunning = false;
+          const escDst = String(st.destPath || '').replace(/</g, '&lt;');
+          const summary = `Convers&atilde;o conclu&iacute;da, ${senhor()}: <strong>${st.done}/${st.total}</strong> TIFF(s) processados, <strong>${st.converted}</strong> JPG(s) gerados (re-encode: ${st.reencoded}, erros: ${st.errors}).<br/>Destino: <code>${escDst}</code><br/><br/>Precisa de algo mais, ${senhor()}?`;
+          enqueueTyped(footDiv, summary, 10);
+        }
+      };
+      setTimeout(poll, 350);
+    }
+
+    async function previewRenameInChat(parentDir, baseName, startNum, meta) {
+      JarvisHolo.pulse(0.75, 'SIMULANDO');
+      const r = await api('/api/rename/preview', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parentDir, baseName, exactBase: true, onlyWithFiles: true,
+          startNum: parseInt(startNum, 10), separator: '-'
+        })
+      }).catch(e => ({ ok: false, error: String(e) }));
+
+      if (!r || !r.ok) {
+        addChat('jarvis', `N&atilde;o consegui gerar a pr&eacute;via, ${senhor()}: <code>${String(r && r.error ? r.error : 'erro').replace(/</g, '&lt;')}</code>`);
+        return;
+      }
+      const plan = r.plan || [];
+      if (plan.length === 0) {
+        addChat('jarvis', `Nenhuma pasta com arquivos encontrada para a base <code>${baseName.replace(/</g, '&lt;')}</code>, ${senhor()}.`);
+        return;
+      }
+      const changes = plan.filter(x => x.Changed).length;
+      const lines = plan.map(it =>
+        `&bull; <code>${it.OldName.replace(/</g, '&lt;')}</code> &rarr; <strong><code>${it.NewName.replace(/</g, '&lt;')}</code></strong>` +
+        (it.Changed ? '' : ' <span style="color:var(--muted)">(j&aacute; est&aacute; igual)</span>')
+      ).join('<br/>');
+
+      if (changes === 0) {
+        pendingChatConfirm = null;
+        addChat('jarvis', `Todas as pastas da base <code>${baseName.replace(/</g, '&lt;')}</code> j&aacute; est&atilde;o nessa sequ&ecirc;ncia, ${senhor()}:<br/>${lines}<br/><br/>Precisa de algo mais, ${senhor()}?`, [], meta);
+        return;
+      }
+
+      pendingChatConfirm = { type: 'ren-confirm', parentDir, baseName, plan };
+      addChat('jarvis',
+        `Pr&eacute;via para a base <strong><code>${baseName.replace(/</g, '&lt;')}</code></strong> (outras bases n&atilde;o ser&atilde;o alteradas):<br/>${lines}<br/><br/>Autoriza renomear estas <strong>${changes}</strong> pasta(s), ${senhor()}?`,
+        [], meta);
+    }
+
+    async function inspectRenameFolderInChat(parentDir, preStart, meta) {
+      $('renDir').value = parentDir;
+      const r = await api('/api/rename/groups', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parentDir, separator: '-' })
+      }).catch(e => ({ ok: false, groups: [], error: String(e) }));
+
+      const groups = (r && r.ok && Array.isArray(r.groups)) ? r.groups : [];
+      const escDir = parentDir.replace(/</g, '&lt;');
+      if (groups.length === 0) {
+        pendingChatConfirm = null;
+        addChat('jarvis', `Analisei <code>${escDir}</code>, mas n&atilde;o encontrei subpastas com arquivos para renomear, ${senhor()}.`, [], meta);
+        return;
+      }
+
+      if (groups.length === 1) {
+        const g = groups[0];
+        const flist = g.Folders.map(f => `&bull; <code>${f.Name.replace(/</g, '&lt;')}</code> (${f.FileCount} arquivo(s))`).join('<br/>');
+        if (preStart !== null && !isNaN(preStart)) {
+          await previewRenameInChat(parentDir, g.BaseName, preStart, meta);
+          return;
+        }
+        pendingChatConfirm = { type: 'ren-start', parentDir, baseName: g.BaseName };
+        addChat('jarvis',
+          `Encontrei em <code>${escDir}</code> as seguintes pastas com arquivos na base <strong><code>${g.BaseName.replace(/</g, '&lt;')}</code></strong>:<br/>${flist}<br/><br/>Em qual n&uacute;mero de sequ&ecirc;ncia o ${senhor()} quer iniciar para <code>${g.BaseName.replace(/</g, '&lt;')}</code>?`,
+          [], meta);
+        return;
+      }
+
+      // Multiplas bases diferentes na mesma pasta mae -> pergunta qual base alterar (sem misturar!)
+      const glines = groups.map((g, idx) => {
+        const nomes = g.Folders.map(f => `<code>${f.Name.replace(/</g, '&lt;')}</code> (${f.FileCount})`).join(', ');
+        return `<strong>${idx + 1})</strong> Base <strong><code>${g.BaseName.replace(/</g, '&lt;')}</code></strong> &mdash; ${g.Folders.length} pasta(s) com arquivos: ${nomes}`;
+      }).join('<br/>');
+      pendingChatConfirm = { type: 'ren-group', parentDir, groups, preStart };
+      addChat('jarvis',
+        `Encontrei em <code>${escDir}</code> pastas com arquivos em <strong>${groups.length} bases diferentes</strong>:<br/>${glines}<br/><br/>Qual sequ&ecirc;ncia/base o ${senhor()} deseja alterar? (Digite o n&uacute;mero, ex: <strong>1</strong>, ou o nome da base)`,
+        [], meta);
+    }
+
+    async function executeIntent(intent, txt, low, pathFound) {
+      const meta = { userTxt: txt, low, pathFound, intent };
+
+      if (intent === 'rename') {
+        const mStart = low.match(/(?:comec\w*|inici\w*|partir|apartir)\s+(?:n[ao]s?\s+|d[ao]s?\s+|em\s+)?(?:pasta\s+)?-?(\d+)(?=$|[\s.,;!?])/i)
+                    || low.match(/\bpasta\s+-?(\d+)(?=$|[\s.,;!?])/i);
+        const preStart = mStart ? parseInt(mStart[1], 10) : null;
+
+        let folderQuery = pathFound;
+        if (!folderQuery) {
+          const mFold = txt.match(/(?:pasta|diretorio|diret\u00f3rio)\s+(?:"([^"]+)"|'([^']+)'|(.+?))(?=\s+(?:comec\w*|come\u00e7\w*|inici\w*|partir|para|em|com)\b|[.,;!?]|$)/i);
+          if (mFold) {
+            const cand = (mFold[1] || mFold[2] || mFold[3] || '').trim();
+            if (cand && !/^-?\d+$/.test(cand)) folderQuery = cand;
+          }
+        }
+
+        if (!folderQuery) {
+          pendingChatConfirm = { type: 'ren-folder', preStart };
+          addChat('jarvis', `Qual pasta cont&eacute;m as subpastas que o ${senhor()} deseja renomear? (Digite o nome da pasta ou cole o caminho)`, [], meta);
+          return;
+        }
+
+        const res = await api('/api/find-folder', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: folderQuery })
+        }).catch(() => ({ ok: false, matches: [] }));
+        const matches = (res && res.ok && Array.isArray(res.matches)) ? res.matches : [];
+
+        if (matches.length === 1) {
+          await inspectRenameFolderInChat(matches[0].Path, preStart, meta);
+          return;
+        }
+        if (matches.length > 1) {
+          const lista = matches.map((m, i) => `${i + 1}) <code>${m.Path.replace(/</g, '&lt;')}</code>`).join('<br/>');
+          pendingChatConfirm = { type: 'ren-pick-dir', matches, preStart };
+          addChat('jarvis', `Encontrei mais de uma pasta para <strong>${folderQuery.replace(/</g, '&lt;')}</strong>:<br/>${lista}<br/>Digite o n&uacute;mero da pasta desejada (ex: <strong>1</strong>) ou <strong>cancelar</strong>.`, [], meta);
+          return;
+        }
+
+        pendingChatConfirm = { type: 'ren-folder', preStart };
+        addChat('jarvis', `N&atilde;o encontrei a pasta <strong>${folderQuery.replace(/</g, '&lt;')}</strong>. Cole o caminho completo ou informe outro nome de pasta, ${senhor()}.`, [], meta);
+        return;
+      }
+
+      if (intent === 'tiff') {
         const mKb = txt.match(/(\d+)\s*kb/i);
         const mQual = txt.match(/qualidade\s*(\d+)/i);
         if (mKb) $('tifLimit').value = mKb[1];
@@ -2763,31 +3188,25 @@ $htmlTemplate = @'
             $('tifSrc').value = m.Path;
             const escPath = m.Path.replace(/</g, '&lt;');
             if (m.TiffCount > 0) {
+              const lim = $('tifLimit').value || '999';
+              const qual = $('tifQual').value || '80';
+              pendingChatConfirm = { type: 'tiff', srcDir: m.Path, count: m.TiffCount };
               addChat('jarvis',
-                `Encontrei a pasta <code>${escPath}</code> com <strong>${m.TiffCount}</strong> arquivo(s) TIFF` +
-                (mKb ? ` (limite ${mKb[1]} KB)` : '') +
-                `. Clique abaixo para abrir o conversor, revisar os dados e confirmar:`, [
-                { label: `Abrir Conversor (${m.TiffCount} TIFFs)`, cls: 'btn-cyan', onClick: () => { showPanel('tiff'); loadTiffPreview(); } }
-              ]);
+                `Encontrei a pasta <code>${escPath}</code> com <strong>${m.TiffCount}</strong> arquivo(s) TIFF (limite <strong>${lim} KB</strong>, qualidade <strong>${qual}</strong>).<br/>Autoriza iniciar a convers&atilde;o para JPG agora, ${senhor()}?`,
+                [], meta);
             } else {
               addChat('jarvis',
-                `Encontrei a pasta <code>${escPath}</code>, mas n&atilde;o h&aacute; arquivos <code>.tif</code> ou <code>.tiff</code> diretamente dentro dela.`, [
-                { label: 'Abrir Conversor', cls: 'btn-cyan', onClick: () => showPanel('tiff') },
-                { label: 'Escolher Outra Pasta', onClick: async () => { const p = await pickFolderInto('tifSrc', 'Escolha a pasta com os TIFFs'); if (p) { showPanel('tiff'); loadTiffPreview(); } } }
-              ]);
+                `Encontrei a pasta <code>${escPath}</code>, mas n&atilde;o h&aacute; arquivos <code>.tif</code> ou <code>.tiff</code> nela (nem nas subpastas). Informe outra pasta ou caminho, ${senhor()}.`,
+                [], meta);
             }
             return;
           }
           if (matches.length > 1) {
             const lista = matches.map((m, i) => `${i + 1}) <code>${m.Path.replace(/</g, '&lt;')}</code> (${m.TiffCount} TIFFs)`).join('<br/>');
+            pendingChatConfirm = { type: 'tiff-pick', matches };
             addChat('jarvis',
-              `Encontrei mais de uma pasta correspondente a <strong>${folderQuery.replace(/</g, '&lt;')}</strong>:<br/>${lista}<br/>Qual deseja abrir no conversor?`,
-              matches.map((m, i) => ({
-                label: `Abrir Conversor #${i + 1} (${m.TiffCount} TIFFs)`,
-                cls: i === 0 ? 'btn-cyan' : '',
-                onClick: () => { $('tifSrc').value = m.Path; showPanel('tiff'); loadTiffPreview(); }
-              }))
-            );
+              `Encontrei mais de uma pasta correspondente a <strong>${folderQuery.replace(/</g, '&lt;')}</strong>:<br/>${lista}<br/>Digite o n&uacute;mero da pasta que deseja converter (ex: <strong>1</strong>) ou <strong>cancelar</strong>.`,
+              [], meta);
             return;
           }
 
@@ -2795,46 +3214,186 @@ $htmlTemplate = @'
             `Procurei pela pasta <strong>${folderQuery.replace(/</g, '&lt;')}</strong> na pasta base, &Aacute;rea de Trabalho, Downloads, Documentos, OneDrive e discos dispon&iacute;veis, mas n&atilde;o a encontrei. Se ela estiver em um caminho de rede <code>\\\\servidor\\...</code> ou em uma subpasta mais funda, informe o caminho completo ou selecione manualmente:`, [
             { label: 'Escolher Pasta e Abrir Conversor', cls: 'btn-cyan', onClick: async () => { const p = await pickFolderInto('tifSrc', 'Escolha a pasta com os TIFFs'); if (p) { showPanel('tiff'); loadTiffPreview(); } } },
             { label: 'Abrir Conversor', onClick: () => showPanel('tiff') }
-          ]);
+          ], meta);
           return;
         }
 
         addChat('jarvis', `Entendido: <strong>Resgate Kodak (TIFF &rarr; JPG)</strong>` +
           (mKb ? ` (limite ${mKb[1]} KB)` : '') + `. Como deseja prosseguir?`, [
           { label: 'Abrir Conversor', cls: 'btn-cyan', onClick: () => showPanel('tiff') },
-          { label: 'Escolher Pasta e Iniciar', cls: 'btn-ok', onClick: async () => { const p = $('tifSrc').value || await pickFolderInto('tifSrc', 'Escolha a pasta com os TIFFs'); if (p) { showPanel('tiff'); startTiff(); } } }
-        ]);
+          { label: 'Escolher Pasta e Abrir Conversor', cls: 'btn-ok', onClick: async () => { const p = $('tifSrc').value || await pickFolderInto('tifSrc', 'Escolha a pasta com os TIFFs'); if (p) { showPanel('tiff'); loadTiffPreview(); } } }
+        ], meta);
         return;
       }
 
-      if (/(planilha|excel|xlsx|csv|bater|conferir.*caixa|cruzar)/.test(low)) {
+      if (intent === 'excel') {
         if (pathFound) {
           if (/\.(xlsx|csv)$/i.test(pathFound)) $('exFile').value = pathFound;
           else $('exDir').value = pathFound;
         }
         addChat('jarvis', `Pronto para cruzar <strong>Planilha Excel &times; Pastas</strong>. Escolha a planilha e a pasta raiz no m&oacute;dulo:`, [
           { label: 'Abrir Planilha x Pastas', cls: 'btn-cyan', onClick: () => showPanel('excel') }
-        ]);
+        ], meta);
         return;
       }
 
-      if (/(corromp|quebrad|defeit|danific|0\s*kb|vazio)/.test(low)) {
+      if (intent === 'corrupt') {
         if (pathFound) $('corDir').value = pathFound;
         addChat('jarvis', `M&oacute;dulo <strong>Detector de JPG Corrompido</strong> pronto` + (pathFound ? ` para <code>${pathFound}</code>` : '') + `.`, [
           { label: 'Abrir e Iniciar Varredura', cls: 'btn-cyan', onClick: async () => { const p = $('corDir').value || await pickFolderInto('corDir', 'Escolha a pasta para testar JPGs'); if (p) { showPanel('corrupt'); startCorrupt(); } } }
-        ]);
+        ], meta);
         return;
       }
 
       const talk = jarvisSmallTalk(low, txt);
-      if (talk) { addChat('jarvis', talk.html, talk.actions || []); return; }
+      if (talk) { addChat('jarvis', talk.html, talk.actions || [], meta); return; }
 
       addChat('jarvis', pick(JV_FALLBACK) + '<br/>No momento domino: <strong>1) Renumerar pastas</strong>, <strong>2) Planilha &times; Pastas</strong>, <strong>3) Converter TIFF Kodak</strong> e <strong>4) Buscar JPG corrompido</strong>.', [
         { label: '1. Renumerar', onClick: () => showPanel('rename') },
         { label: '2. Planilha', onClick: () => showPanel('excel') },
         { label: '3. TIFF Kodak', onClick: () => showPanel('tiff') },
         { label: '4. JPG Corrompido', onClick: () => showPanel('corrupt') }
-      ]);
+      ], meta);
+    }
+
+    async function handleChatCommand(raw) {
+      try {
+        const txt = raw.trim();
+        if (!txt) return;
+        addChat('user', txt.replace(/</g, '&lt;'));
+        $('chatInput').value = '';
+        JarvisHolo.pulse(1.0, 'ANALISANDO');
+
+        const low = txt.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+        // Comando digitado para interromper conversao em andamento
+        if (chatTiffRunning && /^(parar|pare|cancela|cancelar|stop|interromper)\b/.test(low.trim())) {
+          await api('/api/tiff/stop', { method: 'POST' }).catch(() => {});
+          addChat('jarvis', `Solicita&ccedil;&atilde;o de parada enviada, ${senhor()}. Interrompendo a convers&atilde;o...`);
+          return;
+        }
+
+        // Comando digitado para desfazer a ultima renomeacao
+        if (/^(desfazer|desfaca|reverter|voltar nomes)\b/.test(low.trim())) {
+          JarvisHolo.pulse(0.9, 'DESFAZENDO');
+          const ru = await api('/api/rename/undo', { method: 'POST' }).catch(e => ({ ok: false, error: String(e) }));
+          if (ru && ru.ok) {
+            addChat('jarvis', `Desfeito, ${senhor()}: <strong>${ru.renamed}</strong> pasta(s) voltaram ao nome anterior.<br/><br/>Precisa de algo mais, ${senhor()}?`);
+          } else {
+            addChat('jarvis', `N&atilde;o h&aacute; renomea&ccedil;&atilde;o recente para desfazer, ${senhor()}` + (ru && ru.error ? ` (<code>${String(ru.error).replace(/</g, '&lt;')}</code>)` : '') + `.`);
+          }
+          return;
+        }
+
+        // Se ha uma confirmacao pendente no chat (TIFF ou Renomear)
+        if (pendingChatConfirm) {
+          const cleanResp = low.replace(/[!?.,;]+/g, ' ').trim();
+          const isCancel = /^(nao|n|cancela|cancelar|deixa|esquece|parar)\b/.test(cleanResp);
+          const isYes = /^(sim|s|autorizo|pode|pode converter|pode renomear|pode ir|ok|okay|confirmo|manda bala|vai|claro|com certeza|iniciar|converter|renomear)\b/.test(cleanResp);
+
+          if (pendingChatConfirm.type === 'tiff') {
+            if (isYes) { const p = pendingChatConfirm; await startTiffInChat(p.srcDir, p.count); return; }
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Convers&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+          } else if (pendingChatConfirm.type === 'tiff-pick') {
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Convers&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+            const mIdx = cleanResp.match(/(\d+)/);
+            if (mIdx) {
+              const idx = parseInt(mIdx[1], 10) - 1;
+              if (idx >= 0 && idx < pendingChatConfirm.matches.length) {
+                const chosen = pendingChatConfirm.matches[idx];
+                pendingChatConfirm = { type: 'tiff', srcDir: chosen.Path, count: chosen.TiffCount };
+                addChat('jarvis', `Selecionada <code>${chosen.Path.replace(/</g, '&lt;')}</code> com <strong>${chosen.TiffCount}</strong> arquivo(s) TIFF.<br/>Autoriza iniciar a convers&atilde;o para JPG agora, ${senhor()}?`);
+                return;
+              }
+            }
+          } else if (pendingChatConfirm.type === 'ren-folder') {
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Renomea&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+            const p = pendingChatConfirm; pendingChatConfirm = null;
+            const q = extractPath(txt) || txt.replace(/^pasta\s+/i, '').trim();
+            const res = await api('/api/find-folder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: q }) }).catch(() => ({ ok: false, matches: [] }));
+            const matches = (res && res.ok && Array.isArray(res.matches)) ? res.matches : [];
+            if (matches.length === 1) { await inspectRenameFolderInChat(matches[0].Path, p.preStart, null); return; }
+            if (matches.length > 1) {
+              const lista = matches.map((m, i) => `${i + 1}) <code>${m.Path.replace(/</g, '&lt;')}</code>`).join('<br/>');
+              pendingChatConfirm = { type: 'ren-pick-dir', matches, preStart: p.preStart };
+              addChat('jarvis', `Encontrei mais de uma pasta para <strong>${q.replace(/</g, '&lt;')}</strong>:<br/>${lista}<br/>Digite o n&uacute;mero da pasta desejada (ex: <strong>1</strong>) ou <strong>cancelar</strong>.`);
+              return;
+            }
+            pendingChatConfirm = { type: 'ren-folder', preStart: p.preStart };
+            addChat('jarvis', `N&atilde;o encontrei a pasta <strong>${q.replace(/</g, '&lt;')}</strong>. Cole o caminho completo ou informe outro nome, ${senhor()}.`);
+            return;
+          } else if (pendingChatConfirm.type === 'ren-pick-dir') {
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Renomea&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+            const mIdx = cleanResp.match(/(\d+)/);
+            if (mIdx) {
+              const idx = parseInt(mIdx[1], 10) - 1;
+              if (idx >= 0 && idx < pendingChatConfirm.matches.length) {
+                const chosen = pendingChatConfirm.matches[idx];
+                const ps = pendingChatConfirm.preStart;
+                pendingChatConfirm = null;
+                await inspectRenameFolderInChat(chosen.Path, ps, null);
+                return;
+              }
+            }
+          } else if (pendingChatConfirm.type === 'ren-group') {
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Renomea&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+            const p = pendingChatConfirm;
+            let chosen = null;
+            if (/^\d+$/.test(cleanResp)) {
+              const idx = parseInt(cleanResp, 10) - 1;
+              if (idx >= 0 && idx < p.groups.length) chosen = p.groups[idx];
+            } else {
+              const normIn = cleanResp;
+              chosen = p.groups.find(g => g.BaseName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '') === normIn)
+                    || p.groups.find(g => g.BaseName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').includes(normIn));
+            }
+            if (chosen) {
+              if (p.preStart !== null && !isNaN(p.preStart)) {
+                pendingChatConfirm = null;
+                await previewRenameInChat(p.parentDir, chosen.BaseName, p.preStart, null);
+                return;
+              }
+              pendingChatConfirm = { type: 'ren-start', parentDir: p.parentDir, baseName: chosen.BaseName };
+              addChat('jarvis', `Selecionada a base <strong><code>${chosen.BaseName.replace(/</g, '&lt;')}</code></strong> (${chosen.Folders.length} pasta(s) com arquivos).<br/>Em qual n&uacute;mero de sequ&ecirc;ncia o ${senhor()} quer iniciar?`);
+              return;
+            }
+            addChat('jarvis', `N&atilde;o identifiquei qual grupo escolher. Digite o n&uacute;mero (de 1 a ${p.groups.length}) ou o nome da base, ${senhor()}.`);
+            return;
+          } else if (pendingChatConfirm.type === 'ren-start') {
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Renomea&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+            const mNum = cleanResp.match(/-?(\d+)/);
+            if (mNum) {
+              const p = pendingChatConfirm;
+              pendingChatConfirm = null;
+              await previewRenameInChat(p.parentDir, p.baseName, parseInt(mNum[1], 10), null);
+              return;
+            }
+            addChat('jarvis', `Informe um n&uacute;mero inicial para a sequ&ecirc;ncia de <code>${pendingChatConfirm.baseName.replace(/</g, '&lt;')}</code> (ex: <strong>7</strong>) ou digite <strong>cancelar</strong>.`);
+            return;
+          } else if (pendingChatConfirm.type === 'ren-confirm') {
+            if (isYes) {
+              const p = pendingChatConfirm; pendingChatConfirm = null;
+              JarvisHolo.pulse(1.1, 'RENOMEANDO');
+              const rx = await api('/api/rename/execute', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ parentDir: p.parentDir, plan: p.plan })
+              }).catch(e => ({ ok: false, error: String(e) }));
+              if (rx && rx.ok) {
+                if ($('btnRenUndo')) $('btnRenUndo').disabled = !rx.canUndo;
+                addChat('jarvis', `Renomea&ccedil;&atilde;o conclu&iacute;da, ${senhor()}: <strong>${rx.renamed}</strong> pasta(s) da base <code>${p.baseName.replace(/</g, '&lt;')}</code> atualizadas com sucesso. (Se precisar reverter, basta digitar <strong>desfazer</strong>.)<br/><br/>Precisa de algo mais, ${senhor()}?`);
+              } else {
+                addChat('jarvis', `Ocorreu um erro ao renomear, ${senhor()}: <code>${String(rx && rx.error ? rx.error : 'erro').replace(/</g, '&lt;')}</code>`);
+              }
+              return;
+            }
+            if (isCancel) { pendingChatConfirm = null; addChat('jarvis', `Renomea&ccedil;&atilde;o cancelada, ${senhor()}. Precisa de algo mais?`); return; }
+          }
+          pendingChatConfirm = null;
+        }
+
+        const pathFound = extractPath(txt);
+        const intent = detectIntent(low);
+        await executeIntent(intent, txt, low, pathFound);
       } catch (err) {
         addChat('jarvis', 'Ocorreu um erro ao interpretar o comando, senhor: <code>' + String(err && err.message ? err.message : err) + '</code>');
       }
@@ -3199,15 +3758,20 @@ $htmlUi = $htmlUiBase.Replace('__INIT_HOLO_MODE__', $script:HoloMode)
 # WORKERS PARALELOS (TIFF -> JPG & DETECTOR DE JPG CORROMPIDO)
 # ==============================================================================
 $tiffWorker = {
-    param($State, $Queue, $DstDir, $Quality, $MaxW, $LimitKB)
-    $path = $null
-    while (-not $State.StopRequested -and $Queue.TryDequeue([ref]$path)) {
+    param($State, $Queue, $Quality, $MaxW, $LimitKB)
+    $job = $null
+    while (-not $State.StopRequested -and $Queue.TryDequeue([ref]$job)) {
         try {
+            $path = $job[0]
+            $itemDst = $job[1]
+            if (-not [System.IO.Directory]::Exists($itemDst)) {
+                [System.IO.Directory]::CreateDirectory($itemDst) | Out-Null
+            }
             $State.LastItem = [System.IO.Path]::GetFileName($path)
-            [JarvisCore]::ConvertSingleTiff($path, $DstDir, $Quality, $MaxW, $LimitKB, $State)
+            [JarvisCore]::ConvertSingleTiff($path, $itemDst, $Quality, $MaxW, $LimitKB, $State)
         } catch {
             [System.Threading.Interlocked]::Increment([ref]$State.Errors) | Out-Null
-            $State.AddLog("ERRO em $([System.IO.Path]::GetFileName($path)): $($_.Exception.Message)")
+            $State.AddLog("ERRO em $([System.IO.Path]::GetFileName($job[0])): $($_.Exception.Message)")
         } finally {
             [System.Threading.Interlocked]::Increment([ref]$State.Done) | Out-Null
         }
@@ -3316,10 +3880,22 @@ try {
                 if ([string]::IsNullOrEmpty($p)) { $req.SendText('application/json', '{"cancelled":true}') }
                 else { $req.SendText('application/json', (@{ cancelled = $false; path = $p } | ConvertTo-Json -Compress)) }
             }
+            '/api/rename/groups' {
+                try {
+                    $b = $req.BodyText | ConvertFrom-Json
+                    $sep = if ($b -and $b.separator) { [string]$b.separator } else { '-' }
+                    $groups = [JarvisCore]::ScanRenameGroups([string]$b.parentDir, $sep)
+                    $req.SendText('application/json', (@{ ok = $true; groups = @($groups) } | ConvertTo-Json -Depth 5 -Compress))
+                } catch { $req.SendText('application/json', (@{ ok = $false; error = $_.Exception.Message; groups = @() } | ConvertTo-Json -Compress)) }
+            }
             '/api/rename/preview' {
                 try {
                     $b = $req.BodyText | ConvertFrom-Json
-                    $plan = [JarvisCore]::PreviewRenameFolders($b.parentDir, $b.filterPrefix, $b.newPrefix, [int]$b.startNum, [string]$b.separator, [bool]$b.firstNoSuffix, [int]$b.padDigits)
+                    if ($b.exactBase) {
+                        $plan = [JarvisCore]::PreviewRenameGroup([string]$b.parentDir, [string]$b.baseName, [int]$b.startNum, [string]$b.separator, [bool]$b.onlyWithFiles)
+                    } else {
+                        $plan = [JarvisCore]::PreviewRenameFolders($b.parentDir, $b.filterPrefix, $b.newPrefix, [int]$b.startNum, [string]$b.separator, [bool]$b.firstNoSuffix, [int]$b.padDigits)
+                    }
                     $req.SendText('application/json', (@{ ok = $true; plan = @($plan) } | ConvertTo-Json -Depth 4 -Compress))
                 } catch { $req.SendText('application/json', (@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)) }
             }
@@ -3378,29 +3954,41 @@ try {
             '/api/tiff/start' {
                 try {
                     $b = $req.BodyText | ConvertFrom-Json
-                    $src = [string]$b.srcDir
+                    $src = ([string]$b.srcDir).TrimEnd('\', '/')
                     if (-not (Test-Path $src)) { throw "Pasta de origem nao encontrada: $src" }
-                    $dst = if ([string]::IsNullOrWhiteSpace($b.dstDir)) { Join-Path $src "jpg" } else { [string]$b.dstDir }
-                    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+                    $customDst = if ([string]::IsNullOrWhiteSpace($b.dstDir)) { '' } else { ([string]$b.dstDir).TrimEnd('\', '/') }
+                    $displayDst = if ($customDst) { $customDst } else { (Join-Path $src 'jpg') + ' (ou \jpg em cada subpasta)' }
 
-                    $files = @(Get-ChildItem -Path $src -File | Where-Object { $_.Extension -ieq '.tif' -or $_.Extension -ieq '.tiff' })
+                    $files = @(Get-ChildItem -Path $src -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+                        ($_.Extension -ieq '.tif' -or $_.Extension -ieq '.tiff') -and
+                        ($_.Directory.Name -ine 'jpg')
+                    })
                     Cleanup-Jobs ([ref]$script:TiffPool) ([ref]$script:TiffJobs)
                     $tiffState = New-Object TiffJobState
-                    $tiffState.Total = $files.Count; $tiffState.DestPath = $dst; $tiffState.IsRunning = ($files.Count -gt 0)
+                    $tiffState.Total = $files.Count; $tiffState.DestPath = $displayDst; $tiffState.IsRunning = ($files.Count -gt 0)
 
                     if ($files.Count -gt 0) {
-                        $q = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
-                        foreach ($f in $files) { $q.Enqueue($f.FullName) }
+                        $q = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string[]]'
+                        foreach ($f in $files) {
+                            $fileDir = $f.DirectoryName.TrimEnd('\', '/')
+                            if ($customDst) {
+                                $relSub = if ($fileDir.Length -gt $src.Length) { $fileDir.Substring($src.Length).TrimStart('\', '/') } else { '' }
+                                $itemDst = if ($relSub) { Join-Path $customDst $relSub } else { $customDst }
+                            } else {
+                                $itemDst = Join-Path $fileDir 'jpg'
+                            }
+                            $q.Enqueue([string[]]@($f.FullName, $itemDst))
+                        }
                         $th = [Math]::Max(1, [Math]::Min(10, [Math]::Min($files.Count, [int]$b.threads)))
                         $script:TiffPool = [RunspaceFactory]::CreateRunspacePool(1, $th); $script:TiffPool.Open()
                         $script:TiffJobs = @()
                         for ($i = 0; $i -lt $th; $i++) {
                             $ps = [PowerShell]::Create(); $ps.RunspacePool = $script:TiffPool
-                            $null = $ps.AddScript($tiffWorker).AddArgument($tiffState).AddArgument($q).AddArgument($dst).AddArgument([int]$b.quality).AddArgument([int]$b.maxWidth).AddArgument([int]$b.limitKB)
+                            $null = $ps.AddScript($tiffWorker).AddArgument($tiffState).AddArgument($q).AddArgument([int]$b.quality).AddArgument([int]$b.maxWidth).AddArgument([int]$b.limitKB)
                             $script:TiffJobs += [PSCustomObject]@{ PS = $ps; Async = $ps.BeginInvoke() }
                         }
                     } else {
-                        $tiffState.AddLog("Nenhum arquivo .tif ou .tiff encontrado em: $src")
+                        $tiffState.AddLog("Nenhum arquivo .tif ou .tiff encontrado em (incluindo subpastas): $src")
                     }
                     $req.SendText('application/json', '{"ok":true}')
                 } catch { $req.SendText('application/json', (@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)) }
